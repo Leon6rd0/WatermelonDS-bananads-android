@@ -28,7 +28,9 @@
 #include "../ARMJIT_Internal.h"
 #include "../ARMJIT_RegisterCache.h"
 
+#include <stdio.h>
 #include <unordered_map>
+#include <vector>
 
 namespace melonDS
 {
@@ -223,6 +225,32 @@ public:
     void* Gen_JumpTo7(int kind);
 
     void Comp_BranchSpecialBehaviour(bool taken);
+
+    // Block linking: a block's exit does what ARMv5/ARMv4::Execute's JIT loop does between two blocks
+    // (StopExecution, Timestamp += Cycles against Target) and goes on into the next block itself. An exit whose
+    // target is known when compiling has a slot: a B that ARM_Dispatch patches to the target block once the loop
+    // has dispatched it after this exit (melonds_jit_link, Link), and that UnlinkBlock puts back when the framework
+    // retires or invalidates the target. Other exits look the next block up in FastBlockLookup.
+    void Comp_Exit(bool known, u32 knownR15, bool thumbAfter);
+    void Gen_ExitStubs(int num);
+    void* ExitCheck[2] = {};
+    void* DynExit[2] = {};
+    u32* DynExitBase[2] = {};
+    void Link(u8* slotRX, ARM* cpu, u8* entry);
+    void UnlinkBlock(JitBlockEntry entry);
+    bool LastJumpKnown = false;   // the instruction being compiled jumped to a constant address (Comp_JumpTo(u32))
+    u32 LastJumpR15 = 0;
+    bool LastJumpThumb = false;
+    struct LinkSlot { u32 orig; u32 r15; u32 num; };          // num: the CPU's, | 2 when the target is Thumb code
+    std::unordered_map<u32, LinkSlot> LinkSlots;              // a slot's offset in code memory -> its link path's B
+    std::unordered_map<u32, std::vector<u32>> LinkedTo;       // a block's entry offset -> the slots that jump to it
+    bool LinkBlocks = true;       // MELONDS_JIT_NOLINK=1: every exit goes back to the loop, as melonDS's does
+    u8* RWBase() { return GetWriteableRWPtr() - GetCodeOffset(); }
+
+    // MELONDS_JIT_PERFMAP=1: /tmp/perf-<pid>.map for perf, and the blocks' code in /tmp/melonjit-<pid>.code
+    void DumpBlock(const char* name, u32 addr, const u8* start, const u8* end);
+    FILE* PerfMap = nullptr;
+    FILE* CodeDump = nullptr;
 
     JitBlockEntry AddEntryOffset(u32 offset)
     {

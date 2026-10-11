@@ -44,6 +44,7 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
     u32 newPC;
     u32 cycles = 0;
     bool setupRegion = false;
+    const bool toThumb = addr & 0x1;
 
     if (addr & 0x1 && !Thumb)
     {
@@ -159,6 +160,9 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
         MOVI2R(W0, newPC);
         STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
     }
+    LastJumpKnown = true;   // (block linking: Comp_Exit's known target)
+    LastJumpR15 = newPC;
+    LastJumpThumb = toThumb;
     if ((Thumb || CurInstr.Cond() >= 0xE) && !forceNonConstantCycles)
         ConstantCycles += cycles;
     else

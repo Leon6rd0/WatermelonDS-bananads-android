@@ -506,6 +506,10 @@ bool ARMJIT::ShouldFoldLiteralPoolAddress(u32 cpuNum, u32 literalAddr) const noe
 
 void ARMJIT::RetireJitBlock(JitBlock* block) noexcept
 {
+#if defined(__aarch64__)
+    // exits linked straight to the block jump back to the loop again (ARMJIT_A64's block linking)
+    JITCompiler.UnlinkBlock(block->EntryPoint);
+#endif
     auto it = RestoreCandidates.find(block->InstrHash);
     if (it != RestoreCandidates.end())
     {
@@ -1040,6 +1044,9 @@ void ARMJIT::InvalidateByAddr(u32 localAddr) noexcept
             }
         }
 
+#if defined(__aarch64__)
+        JITCompiler.UnlinkBlock(block->EntryPoint);
+#endif
         FastBlockLookupRegions[block->StartAddrLocal >> 27][(block->StartAddrLocal & 0x7FFFFFF) / 2] = (u64)UINT32_MAX << 32;
         if (block->Num == 0)
             JitBlocks9.erase(block->StartAddr);

@@ -18,6 +18,10 @@
 
 #include "ARMJIT_Compiler.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
 #include "../ARMJIT_Internal.h"
 #include "../ARMInterpreter.h"
 #include "../ARMJIT.h"
@@ -29,6 +33,10 @@
 using namespace Arm64Gen;
 
 extern "C" void ARM_Ret();
+// block linking: the exit slot that took its link path and its CPU (ARM_Dispatch calls melonds_jit_link_pending
+// when the slot is set)
+extern "C" uint64_t melonds_jit_link[2];
+uint64_t melonds_jit_link[2] = {0, 0};
 
 namespace melonDS
 {
@@ -260,6 +268,8 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
         JumpToFuncs9[i] = Gen_JumpTo9(i);
         JumpToFuncs7[i] = Gen_JumpTo7(i);
     }
+    Gen_ExitStubs(0);
+    Gen_ExitStubs(1);
 
     /*
         W4 - whether the register was written to
@@ -448,6 +458,42 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
     JitMemMainSize -= JitMemSecondarySize;
 
     SetCodeBase((u8*)GetRWPtr(), (u8*)GetRXPtr());
+
+    // DynExit's code base, now that it is known
+    const u64 base = (u64)(uintptr_t)GetRXBase();
+    for (int num = 0; num < 2; num++)
+    {
+        u32* p = DynExitBase[num];
+        p[0] = 0xD2800000 | ((u32)(base & 0xFFFF) << 5) | 17;                       // movz x17, #.., lsl #0
+        for (int hw = 1; hw < 4; hw++)
+            p[hw] = 0xF2800000 | (hw << 21) | ((u32)((base >> (16 * hw)) & 0xFFFF) << 5) | 17;  // movk x17, #.., lsl #16*hw
+        FlushIcacheSection((u8*)p, (u8*)(p + 4));
+    }
+
+    LinkBlocks = !getenv("MELONDS_JIT_NOLINK");
+    if (getenv("MELONDS_JIT_PERFMAP"))
+    {
+        char path[64];
+        snprintf(path, sizeof(path), "/tmp/perf-%d.map", (int)getpid());
+        PerfMap = fopen(path, "w");
+        snprintf(path, sizeof(path), "/tmp/melonjit-%d.code", (int)getpid());
+        CodeDump = fopen(path, "wb");
+    }
+}
+
+void Compiler::DumpBlock(const char* name, u32 addr, const u8* start, const u8* end)
+{
+    // perf's JIT map ("start size name") and the code itself (u64 start, u32 size, the bytes), for profiling
+    if (!PerfMap || end <= start)
+        return;
+    fprintf(PerfMap, "%lx %lx %s_%08x\n", (unsigned long)(uintptr_t)start, (unsigned long)(end - start), name, addr);
+    fflush(PerfMap);
+    u64 at = (u64)(uintptr_t)start;
+    u32 n = (u32)(end - start);
+    fwrite(&at, 8, 1, CodeDump);
+    fwrite(&n, 4, 1, CodeDump);
+    fwrite(start, 1, n, CodeDump);
+    fflush(CodeDump);
 }
 
 Compiler::~Compiler()
@@ -669,8 +715,168 @@ void Compiler::Comp_BranchSpecialBehaviour(bool taken)
 
         if (ConstantCycles)
             ADD(RCycles, RCycles, ConstantCycles);
-        QuickTailCall(X0, ARM_Ret);
+        if (taken)
+            Comp_Exit(LastJumpKnown, LastJumpR15, LastJumpThumb);
+        else
+            Comp_Exit(true, R15, Thumb);    // not taken: on to the next instruction (its R15 is stored)
     }
+}
+
+void Compiler::Comp_Exit(bool known, u32 knownR15, bool thumbAfter)
+{
+    if (!LinkBlocks)
+    {
+        QuickTailCall(X0, ARM_Ret);
+        return;
+    }
+
+    if (!known)
+    {
+        B(DynExit[Num]);
+        return;
+    }
+
+    // the checks (ExitCheck), then the slot: a B to its link path in the far region, until ARM_Dispatch links it
+    BL(ExitCheck[Num]);
+    u8* slot = GetWriteableRWPtr();
+    u8* slotRX = (u8*)GetRXPtr();
+    SwapCodeRegion();
+    u8* linkPath = (u8*)GetRXPtr();
+    SwapCodeRegion();
+    B(linkPath);
+    LinkSlots[(u32)(slotRX - GetRXBase())] = {*(u32*)slot, knownR15, Num | (thumbAfter ? 2u : 0u)};
+
+    // the link path: ask ARM_Dispatch to link the slot to the block the loop dispatches next, then back to it
+    SwapCodeRegion();
+    MOVP2R(X16, slotRX);
+    MOVP2R(X17, &melonds_jit_link[0]);
+    STP(INDEX_SIGNED, X16, RCPU, X17, 0);
+    QuickTailCall(X16, ARM_Ret);
+    FlushIcacheSection(linkPath, (u8*)GetRXPtr());   // (the far region's code isn't in CompileBlock's flush)
+    SwapCodeRegion();
+}
+
+void Compiler::Gen_ExitStubs(int num)
+{
+    // ExitCheck (a BL from an exit with a known target): what ARMv5/ARMv4::Execute's loop does after a block.
+    // StopExecution (an IRQ, a halt, an idle loop) is the loop's to handle; otherwise Timestamp += Cycles,
+    // Cycles = 0, and on (a return to the exit's slot) while Timestamp < Target. Back to the loop is a return
+    // to ARM_Ret, which keeps the return stack in step.
+    u64* ts = num ? &NDS.ARM7Timestamp : &NDS.ARM9Timestamp;   // its Target is the next u64
+    ExitCheck[num] = GetRXPtr();
+    {
+        LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, StopExecution));
+        FixupBranch stop = CBNZ(W0);
+        MOVP2R(X16, ts);
+        LDP(INDEX_SIGNED, X17, X0, X16, 0);
+        SXTW(X1, RCycles);
+        ADD(X17, X17, X1);
+        STR(INDEX_UNSIGNED, X17, X16, 0);
+        MOVI2R(RCycles, 0);
+        CMP(X17, X0);
+        FixupBranch late = B(CC_HS);
+        STR(INDEX_UNSIGNED, RCPSR, RCPU, offsetof(ARM, CPSR));   // (the next block reads it from memory)
+        RET();
+        SetJumpTarget(stop);
+        SetJumpTarget(late);
+        MOVP2R(X30, (void*)ARM_Ret);
+        RET();
+    }
+
+    // DynExit (a B from an exit whose target is only known at run time, in R15 and the CPSR's T bit): the same
+    // checks, then the block from FastBlockLookup as the loop finds it: instrAddr = R15 - (Thumb ? 2 : 4); outside
+    // FastBlockLookupStart/Size, back to the loop (it sets the region up); the block is
+    // FastBlockLookup[(instrAddr - Start) / 2] when that entry's upper half is (instrAddr | Num), else back (to
+    // compile it)
+    DynExit[num] = GetRXPtr();
+    {
+        LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, StopExecution));
+        FixupBranch stop = CBNZ(W0);
+        MOVP2R(X16, ts);
+        LDP(INDEX_SIGNED, X17, X0, X16, 0);
+        SXTW(X1, RCycles);
+        ADD(X17, X17, X1);
+        STR(INDEX_UNSIGNED, X17, X16, 0);
+        MOVI2R(RCycles, 0);
+        CMP(X17, X0);
+        FixupBranch late = B(CC_HS);
+        STR(INDEX_UNSIGNED, RCPSR, RCPU, offsetof(ARM, CPSR));
+
+        LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
+        UBFX(W1, RCPSR, 5, 1);
+        MOVI2R(W2, 4);
+        SUB(W1, W2, W1, ArithOption(W1, ST_LSL, 1));
+        SUB(W0, W0, W1);
+        LDR(INDEX_UNSIGNED, W16, RCPU, offsetof(ARM, FastBlockLookupStart));
+        SUB(W17, W0, W16);
+        LDR(INDEX_UNSIGNED, W16, RCPU, offsetof(ARM, FastBlockLookupSize));
+        CMP(W17, W16);
+        FixupBranch outside = B(CC_HS);
+        LDR(INDEX_UNSIGNED, X16, RCPU, offsetof(ARM, FastBlockLookup));
+        LSR(W17, W17, 1);
+        LDR(X16, X16, ArithOption(X17, true));
+        if (num)
+            ORRI2R(W0, W0, 1);
+        CMP(X0, X16, ArithOption(X16, ST_LSR, 32));
+        FixupBranch miss = B(CC_NEQ);
+        // the blocks' code base (GetRXBase() once the constructor has moved it past the stubs): four
+        // instructions that the constructor fills in then (MOVZ/MOVK into X17)
+        DynExitBase[num] = (u32*)GetWriteableRWPtr();
+        for (int i = 0; i < 4; i++)
+            Write32(0xD503201F);
+        ADD(X16, X17, W16, ArithOption(W16));   // + the entry's offset (uxtw)
+        BR(X16);
+        SetJumpTarget(stop);
+        SetJumpTarget(late);
+        SetJumpTarget(outside);
+        SetJumpTarget(miss);
+        QuickTailCall(X16, ARM_Ret);
+    }
+}
+
+void Compiler::Link(u8* slotRX, ARM* cpu, u8* entry)
+{
+    const u32 off = (u32)(slotRX - GetRXBase());
+    auto it = LinkSlots.find(off);
+    if (it == LinkSlots.end() || it->second.r15 != cpu->R[15]
+        || it->second.num != (cpu->Num | ((cpu->CPSR & 0x20) ? 2u : 0u)))
+        return;
+    const s64 d = ((s64)(entry - GetRXBase()) - (s64)off) / 4;
+    if (d < -(1 << 25) || d >= (1 << 25))
+        return;
+    NDS.JIT.JitEnableWrite();
+    u32* slot = (u32*)(RWBase() + off);
+    *slot = 0x14000000 | ((u32)d & 0x3FFFFFF);
+    NDS.JIT.JitEnableExecute();
+    FlushIcacheSection((u8*)slotRX, (u8*)slotRX + 4);
+    LinkedTo[(u32)(entry - GetRXBase())].push_back(off);
+}
+
+void Compiler::UnlinkBlock(JitBlockEntry entry)
+{
+    auto it = LinkedTo.find((u32)((u8*)entry - GetRXBase()));
+    if (it == LinkedTo.end())
+        return;
+    NDS.JIT.JitEnableWrite();
+    for (u32 off : it->second)
+    {
+        auto s = LinkSlots.find(off);
+        if (s == LinkSlots.end())
+            continue;
+        *(u32*)(RWBase() + off) = s->second.orig;
+        FlushIcacheSection(GetRXBase() + off, GetRXBase() + off + 4);
+    }
+    NDS.JIT.JitEnableExecute();
+    LinkedTo.erase(it);
+}
+
+extern "C" void melonds_jit_link_pending(ARM* cpu, u8* entry)
+{
+    u8* slot = (u8*)(uintptr_t)melonds_jit_link[0];
+    ARM* from = (ARM*)(uintptr_t)melonds_jit_link[1];
+    melonds_jit_link[0] = 0;
+    if (from == cpu)
+        cpu->NDS.JIT.JITCompiler.Link(slot, cpu, entry);
 }
 
 JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[], int instrsCount, bool hasMemInstr)
@@ -687,6 +893,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     }
 
     JitBlockEntry res = (JitBlockEntry)GetRXPtr();
+    const ptrdiff_t farStart = OtherCodeRegion;
 
     Thumb = thumb;
     Num = cpu->Num;
@@ -703,6 +910,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
         CurInstr = instrs[i];
         R15 = CurInstr.Addr + (Thumb ? 4 : 8);
         CodeRegion = R15 >> 24;
+        LastJumpKnown = false;
 
         CompileFunc comp = Thumb
             ? T_Comp[CurInstr.Info.Kind]
@@ -821,9 +1029,25 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 
     if (ConstantCycles)
         ADD(RCycles, RCycles, ConstantCycles);
-    QuickTailCall(X0, ARM_Ret);
+    {
+        // the block's own end: on to the next instruction, or where its last instruction jumped (when constant)
+        const FetchedInstr& last = instrs[instrsCount - 1];
+        const bool cond = Thumb ? last.Info.Kind == ARMInstrInfo::tk_BCOND : last.Cond() < 0xE;
+        if (!last.Info.Branches())
+            Comp_Exit(true, R15, Thumb);
+        else if (LastJumpKnown && !cond)
+            Comp_Exit(true, LastJumpR15, LastJumpThumb);
+        else
+            Comp_Exit(false, 0, Thumb);
+    }
 
     FlushIcache();
+
+    if (PerfMap)
+    {
+        DumpBlock(Num ? "mj7" : "mj9", instrs[0].Addr, (const u8*)res, (const u8*)GetRXPtr());
+        DumpBlock(Num ? "mj7f" : "mj9f", instrs[0].Addr, GetRXBase() + farStart, GetRXBase() + OtherCodeRegion);
+    }
 
     return res;
 }
@@ -831,6 +1055,9 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 void Compiler::Reset()
 {
     LoadStorePatches.clear();
+    LinkSlots.clear();
+    LinkedTo.clear();
+    melonds_jit_link[0] = 0;
 
     SetCodePtr(0);
     OtherCodeRegion = JitMemMainSize;

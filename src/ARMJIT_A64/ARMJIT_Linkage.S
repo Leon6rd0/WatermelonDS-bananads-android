@@ -40,6 +40,23 @@ ARM_Dispatch:
     stp x27, x28, [sp, #64]
     stp x29, x30, [sp, #80]
 
+    // block linking: link the exit that just came back here (its slot in melonds_jit_link) to this block
+#ifdef __APPLE__
+    adrp x2, _melonds_jit_link@PAGE
+    ldr x2, [x2, _melonds_jit_link@PAGEOFF]
+#else
+    adrp x2, melonds_jit_link
+    ldr x2, [x2, :lo12:melonds_jit_link]
+#endif
+    cbz x2, 1f
+    stp x0, x1, [sp, #-16]!
+#ifdef __APPLE__
+    bl _melonds_jit_link_pending
+#else
+    bl melonds_jit_link_pending
+#endif
+    ldp x0, x1, [sp], #16
+1:
     mov RCPU, x0
     ldr RCycles, [RCPU, ARM_Cycles_offset]
     ldr RCPSR, [RCPU, ARM_CPSR_offset]
