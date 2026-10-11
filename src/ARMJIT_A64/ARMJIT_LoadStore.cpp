@@ -224,6 +224,7 @@ void Compiler::Comp_MemAccess(int rd, int rn, Op2 offset, int size, int flags)
         patch.PatchOffset = memopStart - loadStorePosition;
         patch.PatchSize = GetCodeOffset() - memopStart;
         LoadStorePatches[loadStorePosition] = patch;
+        FlagsEpoch++;   // (it may become a call)
     }
     else
     {
@@ -612,6 +613,7 @@ s32 Compiler::Comp_MemAccessBlock(int rn, BitSet16 regs, bool store, bool preinc
         {
             patch.PatchOffset = fastPathStart - loadStoreOffsets[i];
             LoadStorePatches[loadStoreOffsets[i]] = patch;
+            FlagsEpoch++;   // (it may become a call)
         }
 
         ABI_PushRegisters({30});

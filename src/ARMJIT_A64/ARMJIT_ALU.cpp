@@ -164,6 +164,20 @@ void Compiler::Comp_RetriveFlags(bool retriveCV)
     if (CurInstr.SetFlags)
         CPSRDirty = true;
 
+    // NZCV has the guest's four flags (or N and Z only, without retriveCV) at the guest's bit positions
+    HostFlagsEpoch = FlagsEpoch;
+    HostFlagsMask = retriveCV ? 0xF : 0xC;
+
+    const u32 want = CurInstr.SetFlags & (retriveCV ? 0xF : 0xC);
+    if (retriveCV && (want & (want - 1)))
+    {
+        // two or more wanted: all four (the instruction sets them all), in three instructions instead of two each
+        MRS(X0, FIELD_NZCV);
+        ANDI2R(RCPSR, RCPSR, 0x0FFFFFFF);
+        ORR(RCPSR, RCPSR, W0);
+        return;
+    }
+
     if (CurInstr.SetFlags & 0x4)
     {
         CSET(W0, CC_EQ);
@@ -275,10 +289,7 @@ void Compiler::Comp_Arithmetic(int op, bool S, ARM64Reg rd, ARM64Reg rn, Op2 op2
         else
         {
             if (op2.IsImm)
-            {
-                MOVI2R(W2, op2.Imm);
                 SUBI2R(rd, rn, op2.Imm, W0);
-            }
             else
                 SUB(rd, rn, op2.Reg.Rm, op2.ToArithOption());
         }

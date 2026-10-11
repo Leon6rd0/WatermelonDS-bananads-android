@@ -551,6 +551,9 @@ public:
   }
 
   virtual ~ARM64XEmitter() {}
+
+  // melonDS: counts the instructions emitted that write the host's NZCV, calls included (Write32)
+  u32 FlagsEpoch = 0;
   void SetCodePtr(ptrdiff_t ptr);
   void SetCodePtrUnsafe(ptrdiff_t ptr);
   void SetCodeBase(u8* rwbase, u8* rxbase);

@@ -94,6 +94,8 @@ void UpdateModeTrampoline(ARM* arm, u32 oldmode, u32 newmode)
 
 void Compiler::A_Comp_MSR()
 {
+    InvalidateHostFlags();
+
     Comp_AddCycles_C();
 
     ARM64Reg val;
@@ -553,6 +555,11 @@ void Compiler::SaveCPSR(bool markClean)
 
 FixupBranch Compiler::CheckCondition(u32 cond)
 {
+    // the guest flags a condition reads: EQ NE Z, CS CC C, MI PL N, VS VC V, HI LS C Z, GE LT N V, GT LE N Z V
+    static const u8 condFlags[16] = {4, 4, 2, 2, 8, 8, 1, 1, 6, 6, 9, 9, 0xD, 0xD, 0, 0};
+    if (cond < 0xE && (condFlags[cond] & ~HostFlagsValid()) == 0)
+        return B((CCFlags)(cond ^ 1));
+
     if (cond >= 0x8)
     {
         LSR(W1, RCPSR, 28);
@@ -723,6 +730,14 @@ void Compiler::Comp_BranchSpecialBehaviour(bool taken)
 }
 
 void Compiler::Comp_Exit(bool known, u32 knownR15, bool thumbAfter)
+{
+    // (an exit doesn't come back: the code after it has the host flags the code before it had)
+    const u32 epoch = FlagsEpoch;
+    Comp_ExitTo(known, knownR15, thumbAfter);
+    FlagsEpoch = epoch;
+}
+
+void Compiler::Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter)
 {
     if (!LinkBlocks)
     {
@@ -901,6 +916,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     ConstantCycles = 0;
     RegCache = RegisterCache<Compiler, ARM64Reg>(this, instrs, instrsCount, true);
     CPSRDirty = false;
+    InvalidateHostFlags();
 
     if (hasMemInstr)
         MOVP2R(RMemBase, Num == 0 ? NDS.JIT.Memory.FastMem9Start : NDS.JIT.Memory.FastMem7Start);
@@ -980,6 +996,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
                 IrregularCycles = comp == NULL;
 
                 FixupBranch skipExecute;
+                const u32 epochBefore = FlagsEpoch, flagsBefore = HostFlagsValid();
                 if (cond < 0xE)
                     skipExecute = CheckCondition(cond);
 
@@ -1012,6 +1029,13 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
                     else
                     {
                         SetJumpTarget(skipExecute);
+                    }
+
+                    // past the join the host's flags are the guest's only where they are both ways
+                    if (FlagsEpoch != epochBefore)
+                    {
+                        HostFlagsMask = flagsBefore & HostFlagsValid();
+                        HostFlagsEpoch = FlagsEpoch;
                     }
                 }
 
@@ -1076,8 +1100,10 @@ void Compiler::Comp_AddCycles_C(bool forceNonConstant)
 
     if (forceNonConstant)
         ConstantCycles += cycles;
-    else
+    else if (!Thumb && CurInstr.Cond() < 0xE)
         ADD(RCycles, RCycles, cycles);
+    else
+        ConstantCycles += cycles;   // (an unconditional instruction's: added with the block's others)
 }
 
 void Compiler::Comp_AddCycles_CI(u32 numI)

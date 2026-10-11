@@ -198,6 +198,14 @@ public:
 
     void Comp_RetriveFlags(bool retriveCV);
 
+    // Which guest flags the host's NZCV still holds (N 8, Z 4, C 2, V 1): those of the last Comp_RetriveFlags,
+    // while the emitter's FlagsEpoch hasn't moved since (no instruction that writes NZCV, no call, no fast memory
+    // access, which may become a call when patched). CheckCondition branches on them directly then.
+    u32 HostFlagsEpoch = 0;
+    u32 HostFlagsMask = 0;
+    u32 HostFlagsValid() const { return HostFlagsEpoch == FlagsEpoch ? HostFlagsMask : 0; }
+    void InvalidateHostFlags() { HostFlagsMask = 0; }
+
     Arm64Gen::FixupBranch CheckCondition(u32 cond);
 
     void Comp_JumpTo(Arm64Gen::ARM64Reg addr, bool switchThumb, bool restoreCPSR = false);
@@ -232,6 +240,7 @@ public:
     // has dispatched it after this exit (melonds_jit_link, Link), and that UnlinkBlock puts back when the framework
     // retires or invalidates the target. Other exits look the next block up in FastBlockLookup.
     void Comp_Exit(bool known, u32 knownR15, bool thumbAfter);
+    void Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter);
     void Gen_ExitStubs(int num);
     void* ExitCheck[2] = {};
     void* DynExit[2] = {};

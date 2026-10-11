@@ -376,8 +376,24 @@ ptrdiff_t ARM64XEmitter::AlignCodePage()
   return m_code;
 }
 
+// melonDS: whether an instruction writes the host's NZCV, or may (a call)
+static bool WritesNZCV(u32 v)
+{
+  return (v & 0x3F000000) == 0x31000000      // adds/subs (immediate)
+      || (v & 0x3F000000) == 0x2B000000      // adds/subs (shifted or extended register)
+      || (v & 0x3FE00000) == 0x3A000000      // adcs/sbcs
+      || (v & 0x3FE00000) == 0x3A400000      // ccmn/ccmp
+      || (v & 0x7F800000) == 0x72000000      // ands (immediate)
+      || (v & 0x7F000000) == 0x6A000000      // ands/bics (shifted register)
+      || (v & 0xFFFFFFE0) == 0xD51B4200      // msr nzcv, xt
+      || (v & 0xFC000000) == 0x94000000      // bl
+      || (v & 0xFFFFFC1F) == 0xD63F0000;     // blr
+}
+
 void ARM64XEmitter::Write32(u32 value)
 {
+  if (WritesNZCV(value))
+    FlagsEpoch++;
   std::memcpy(m_rwbase + m_code, &value, sizeof(u32));
   m_code += sizeof(u32);
 }
