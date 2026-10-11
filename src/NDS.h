@@ -443,7 +443,23 @@ public: // TODO: Encapsulate the rest of these members
     void ClearIRQ(u32 cpu, u32 irq);
     void SetIRQ2(u32 irq);
     void ClearIRQ2(u32 irq);
-    bool HaltInterrupted(u32 cpu) const;
+    // (inline: a halted CPU's Execute asks it every scheduler slice)
+    bool HaltInterrupted(u32 cpu) const
+    {
+        if (cpu == 0)
+        {
+            if (!(IME[0] & 0x1))
+                return false;
+        }
+
+        if (IF[cpu] & IE[cpu])
+            return true;
+
+        if ((ConsoleType == 1) && cpu && (IF2 & IE2))
+            return true;
+
+        return false;
+    }
     void StopCPU(u32 cpu, u32 mask);
     void ResumeCPU(u32 cpu, u32 mask);
     void GXFIFOStall();

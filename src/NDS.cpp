@@ -1839,23 +1839,6 @@ void NDS::ClearIRQ2(u32 irq)
     UpdateIRQ(1);
 }
 
-bool NDS::HaltInterrupted(u32 cpu) const
-{
-    if (cpu == 0)
-    {
-        if (!(IME[0] & 0x1))
-            return false;
-    }
-
-    if (IF[cpu] & IE[cpu])
-        return true;
-
-    if ((ConsoleType == 1) && cpu && (IF2 & IE2))
-        return true;
-
-    return false;
-}
-
 void NDS::StopCPU(u32 cpu, u32 mask)
 {
     if (cpu)

@@ -521,8 +521,11 @@ s32 Compiler::Comp_MemAccessBlock(int rn, BitSet16 regs, bool store, bool preinc
         ? NDS.JIT.Memory.ClassifyAddress9(CurInstr.DataRegion)
         : NDS.JIT.Memory.ClassifyAddress7(CurInstr.DataRegion);
 
+    // (loads too, as melonDS's x64 compiler does: a fault anywhere in the sequence patches all of it into the slow
+    // call and runs it again from the address, which no load in it changes; MELONDS_JIT_NOFASTLDM=1 for stores only)
+    static const bool fastLoads = !getenv("MELONDS_JIT_NOFASTLDM");
     bool compileFastPath = NDS.JIT.FastMemoryEnabled()
-        && store && !usermode && (CurInstr.Cond() < 0xE || NDS.JIT.Memory.IsFastmemCompatible(expectedTarget));
+        && (store || fastLoads) && !usermode && (CurInstr.Cond() < 0xE || NDS.JIT.Memory.IsFastmemCompatible(expectedTarget));
 
     {
         s32 offset = decrement
@@ -530,7 +533,11 @@ s32 Compiler::Comp_MemAccessBlock(int rn, BitSet16 regs, bool store, bool preinc
             : (preinc ? 4 : 0);
 
         if (offset)
+        {
             ADDI2R(W0, MapReg(rn), offset);
+            if (compileFastPath && !store)
+                ANDI2R(W0, W0, ~3);     // (a block transfer ignores the address's low bits)
+        }
         else if (compileFastPath)
             ANDI2R(W0, MapReg(rn), ~3);
         else

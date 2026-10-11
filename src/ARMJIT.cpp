@@ -1098,14 +1098,6 @@ void ARMJIT::CheckAndInvalidateWVRAM(int bank) noexcept
     }
 }
 
-JitBlockEntry ARMJIT::LookUpBlock(u32 num, u64* entries, u32 offset, u32 addr) noexcept
-{
-    u64* entry = &entries[offset / 2];
-    if (*entry >> 32 == (addr | num))
-        return JITCompiler.AddEntryOffset((u32)*entry);
-    return NULL;
-}
-
 void ARMJIT::blockSanityCheck(u32 num, u32 blockAddr, JitBlockEntry entry) noexcept
 {
     u32 localAddr = LocaliseCodeAddress(num, blockAddr);
