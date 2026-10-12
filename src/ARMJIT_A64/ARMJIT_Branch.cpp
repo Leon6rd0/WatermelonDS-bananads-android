@@ -68,8 +68,11 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
         u32 compileTimeCodeCycles = cpu9->RegionCodeCycles;
         cpu9->RegionCodeCycles = regionCodeCycles;
 
-        MOVI2R(W0, regionCodeCycles);
-        STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARMv5, RegionCodeCycles));
+        if (!Comp_KnownCodeStore(regionCodeCycles))
+        {
+            MOVI2R(W0, regionCodeCycles);
+            STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARMv5, RegionCodeCycles));
+        }
 
         setupRegion = newregion != oldregion;
         if (setupRegion)
@@ -120,10 +123,20 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
         cpu7->CodeRegion = codeRegion;
         cpu7->CodeCycles = codeCycles;
 
-        MOVI2R(W0, codeRegion);
-        STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, CodeRegion));
-        MOVI2R(W0, codeCycles);
-        STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, CodeCycles));
+        if (!OptCodeStores)
+        {
+            MOVI2R(W0, codeRegion);
+            STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, CodeRegion));
+            MOVI2R(W0, codeCycles);
+            STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, CodeCycles));
+        }
+        else if (!Comp_KnownCodeStore(codeRegion | ((u64)(u32)codeCycles << 32)))
+        {
+            // both in one (unaligned) 64-bit store: they are neighbours
+            static_assert(offsetof(ARM, CodeCycles) == offsetof(ARM, CodeRegion) + 4, "CodeRegion, CodeCycles");
+            MOVI2R(X0, codeRegion | ((u64)(u32)codeCycles << 32));
+            STUR(X0, RCPU, offsetof(ARM, CodeRegion));
+        }
 
         if (addr & 0x1)
         {
@@ -155,20 +168,38 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
         cpu7->CodeCycles = addr >> 15;
     }
 
-    if (Exit)
+    JumpR15Deferred = Exit && ExitR15Deferrable;   // (then the exit stores it)
+    if (Exit && !JumpR15Deferred)
     {
         MOVI2R(W0, newPC);
         STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
+        R15Stored = true;
     }
     LastJumpKnown = true;   // (block linking: Comp_Exit's known target)
     LastJumpR15 = newPC;
     LastJumpThumb = toThumb;
-    if ((Thumb || CurInstr.Cond() >= 0xE) && !forceNonConstantCycles)
+    if (FoldCondExit)
+        FoldJumpCycles = cycles;   // (added with the block's constant cycles at the taken way's exit)
+    else if ((Thumb || CurInstr.Cond() >= 0xE) && !forceNonConstantCycles)
         ConstantCycles += cycles;
     else
         ADD(RCycles, RCycles, cycles);
 }
 
+
+bool Compiler::Comp_KnownCodeStore(u64 value)
+{
+    // true: the block already stored this value on every path to here, nothing to store. Else the caller stores
+    // it, and when this instruction always runs, it is known from here on.
+    if (!OptCodeStores)
+        return false;
+    if (KnownCodeValid && KnownCodeValue == value)
+        return true;
+    const bool always = Thumb ? CurInstr.Info.Kind != ARMInstrInfo::tk_BCOND : CurInstr.Cond() >= 0xE;
+    KnownCodeValid = always;
+    KnownCodeValue = value;
+    return false;
+}
 
 void* Compiler::Gen_JumpTo9(int kind)
 {
@@ -214,6 +245,8 @@ void* Compiler::Gen_JumpTo9(int kind)
             ANDI2R(RCPSR, RCPSR, ~0x20);
 
         ANDI2R(W0, W0, ~3);
+        if (OptDynAddr)
+            MOV(W4, W0);   // (the next block's address, for DynExitA; | 1 for Thumb below)
         ADD(W0, W0, 4);
         STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARMv5, R[15]));
 
@@ -232,6 +265,8 @@ void* Compiler::Gen_JumpTo9(int kind)
         }
 
         ANDI2R(W0, W0, ~1);
+        if (OptDynAddr)
+            ORRI2R(W4, W0, 1);   // (| 1: Thumb, for DynExitA and DYNCACHE's key)
         ADD(W0, W0, 2);
         STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARMv5, R[15]));
 
@@ -273,6 +308,8 @@ void* Compiler::Gen_JumpTo7(int kind)
         if (kind == 0)
             ANDI2R(RCPSR, RCPSR, ~0x20);
 
+        if (OptDynAddr)
+            MOV(W4, W0);
         ADD(W3, W0, 4);
         STR(INDEX_UNSIGNED, W3, RCPU, offsetof(ARM, R[15]));
 
@@ -294,6 +331,8 @@ void* Compiler::Gen_JumpTo7(int kind)
 
         ANDI2R(W0, W0, ~1);
 
+        if (OptDynAddr)
+            ORRI2R(W4, W0, 1);
         ADD(W3, W0, 2);
         STR(INDEX_UNSIGNED, W3, RCPU, offsetof(ARM, R[15]));
 
@@ -306,6 +345,8 @@ void* Compiler::Gen_JumpTo7(int kind)
 void Compiler::Comp_JumpTo(Arm64Gen::ARM64Reg addr, bool switchThumb, bool restoreCPSR)
 {
     IrregularCycles = true;
+    KnownCodeValid = false;   // (the run-time jump stores them)
+    R15Stored = true;         // (and R15)
 
     if (!restoreCPSR)
     {
@@ -313,6 +354,7 @@ void Compiler::Comp_JumpTo(Arm64Gen::ARM64Reg addr, bool switchThumb, bool resto
             CPSRDirty = true;
         MOV(W0, addr);
         BL((Num ? JumpToFuncs7 : JumpToFuncs9)[switchThumb ? 0 : (Thumb + 1)]);
+        LastJumpViaFunc = OptDynAddr;   // (W4: the next block's address)
     }
     else
     {
@@ -383,6 +425,17 @@ void Compiler::T_Comp_BCOND()
     Comp_JumpTo(R15 + offset + 1, true);
 
     Comp_BranchSpecialBehaviour(true);
+
+    if (FoldCondExit)
+    {
+        // the taken way's exit here, this way goes on to the not taken one
+        Comp_FoldTakenExit(true);
+        FoldActive = true;
+        SetJumpTarget(skipExecute);
+        Comp_AddCycles_C(true);
+        Comp_BranchSpecialBehaviour(false);
+        return;
+    }
 
     FixupBranch skipFailed = B();
     SetJumpTarget(skipExecute);

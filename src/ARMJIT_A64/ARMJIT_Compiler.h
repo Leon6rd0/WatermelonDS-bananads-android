@@ -93,6 +93,7 @@ struct LoadStorePatch
     void* PatchFunc;
     s32 PatchOffset;
     u32 PatchSize;
+    Arm64Gen::ARM64Reg AddrReg = Arm64Gen::W0;   // where the address is when not in W0 (the patch moves it there)
 };
 
 class Compiler : public Arm64Gen::ARM64XEmitter
@@ -239,21 +240,89 @@ public:
     // target is known when compiling has a slot: a B that ARM_Dispatch patches to the target block once the loop
     // has dispatched it after this exit (melonds_jit_link, Link), and that UnlinkBlock puts back when the framework
     // retires or invalidates the target. Other exits look the next block up in FastBlockLookup.
-    void Comp_Exit(bool known, u32 knownR15, bool thumbAfter);
-    void Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter);
+    // storeR15: the exit's R15 isn't in memory yet; the exit stores it (ExitCheckPC, from the word after its slot)
+    void Comp_Exit(bool known, u32 knownR15, bool thumbAfter, bool storeR15 = false);
+    void Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter, bool storeR15);
     void Gen_ExitStubs(int num);
-    void* ExitCheck[2] = {};
-    void* DynExit[2] = {};
-    u32* DynExitBase[2] = {};
+    // [num][1]: the stubs store the CPSR before going on into the next block; [num][0] (OptExitStub, for exits
+    // whose block left RCPSR as it is in memory) don't
+    void* ExitCheck[2][2] = {};
+    void* ExitCheckPC[2][2] = {};
+    void* DynExit[2][2] = {};
+    u32* DynExitBase[2][2] = {};
+    void* DynExitA[2][2] = {};    // (OptDynAddr: DynExit with the next block's address in W4, from a JumpTo function)
+    u32* DynExitBaseA[2][2] = {};
+    bool OptDynAddr = true;       // NODYNADDR: the JumpTo functions leave the address in W4 and an exit after one
+                                  // looks the block up from it (DynExitA)
+    bool LastJumpViaFunc = false; // the instruction being compiled jumped through a JumpTo function
+    bool OptDynCache = true;      // NODYNCACHE: such an exit keeps the last target it went to (its key: address | T)
+                                  // in a word after a link slot it links to that block, like a known exit's
+    const void* StubsStart[4] = {};   // ExitCheck9, DynExit9, ExitCheck7, DynExit7 (for the perf map)
+    bool DynExitLiteral = false;  // DynExitBase is a u64 literal (OptExitStub), not four MOVZ/MOVK to fill in
+    bool JumpR15Deferred = false; // this instruction's constant jump left storing R15 to its exit (OptExitPC)
+    bool ExitR15Deferrable = false;       // ... which it may (CompileBlock decides per instruction)
+    bool LastNotTakenR15Deferred = false; // the block's last instruction's R15 isn't stored before it (OptExitPC)
     void Link(u8* slotRX, ARM* cpu, u8* entry);
     void UnlinkBlock(JitBlockEntry entry);
     bool LastJumpKnown = false;   // the instruction being compiled jumped to a constant address (Comp_JumpTo(u32))
     u32 LastJumpR15 = 0;
     bool LastJumpThumb = false;
-    struct LinkSlot { u32 orig; u32 r15; u32 num; };          // num: the CPU's, | 2 when the target is Thumb code
+    struct LinkSlot { u32 orig; u32 r15; u32 num; u32 lit = 0; };   // num: the CPU's, | 2 when the target is Thumb
+                                                              // code; lit: a DYNCACHE slot's key word, 0 otherwise
     std::unordered_map<u32, LinkSlot> LinkSlots;              // a slot's offset in code memory -> its link path's B
     std::unordered_map<u32, std::vector<u32>> LinkedTo;       // a block's entry offset -> the slots that jump to it
     bool LinkBlocks = true;       // MELONDS_JIT_NOLINK=1: every exit goes back to the loop, as melonDS's does
+
+    // Code generation improvements (patch 0007), each on unless its MELONDS_JIT_NO* variable is set (or
+    // MELONDS_JIT_OLDCODEGEN=1, which turns them all off). Read once, in the constructor.
+    bool OptFastEntry = true;     // NOFASTENTRY: x26 set by a per-block entry prologue that linked exits skip
+    bool OptCondExit = true;      // NOCONDEXIT: a conditional branch ending a block gets two known (linkable) exits
+    bool OptMemAddr = true;       // NOMEMADDR: no copy of the base register for [rn] accesses
+    bool OptCodeStores = true;    // NOCODESTORES: CodeRegion/CodeCycles/RegionCodeCycles stores deduplicated
+    bool OptDead = true;          // NODEAD: no dead CLS/CLZ before ARM7 multiplies, ARM9 CodeCycles stores for
+                                  // compiled instructions, or R15 loads for conditional branches
+    bool OptExitStub = true;      // NOEXITSTUB: shorter exit stubs, and no CPSR store when RCPSR is unchanged
+    bool OptExitPC = true;        // NOEXITPC: a constant exit's R15 stored by the exit stub, from a literal
+    bool OptSelfLoop = true;      // NOSELFLOOP: an exit back to its own block's start does the checks inline
+    bool OptLoopRegs = false;     // LOOPREGS=1 (off by default): a block that loops back to its own start keeps the guest registers
+                                  // it uses in host registers round the loop (LoopMode)
+    bool LoopNoTs = false, LoopNoSigned = false, LoopNoLazy = false, LoopNoXfer = false;   // (LOOPREGS's parts)
+    bool LoopMode = false;        // the block being compiled does (LoopBlock decides)
+    u8* LoopBodyRX = nullptr;     // ... where its loop goes back to: past the entry's loads
+    bool LoopBlock(FetchedInstr instrs[], int instrsCount);
+    bool OptFoldExit = true;      // NOFOLDEXIT: a conditional immediate branch ending a block takes its exits from
+                                  // each way directly (no join, no second condition check, one cycle add each)
+    bool FoldCondExit = false;    // the instruction being compiled is such a branch
+    bool FoldActive = false;      // ... and has its taken way's exit already (Comp_FoldTakenExit)
+    u32 FoldJumpCycles = 0;       // ... with the jump's cycles still to add
+    void Comp_FoldTakenExit(bool notTakenCycles);
+    bool OptLazyFlags = true;     // NOLAZYFLAGS: in a LoopMode block, an arithmetic instruction's flags stay in the
+                                  // host's NZCV until something would change or read them (PendingFlags), and the
+                                  // way round the loop leaves them out when the loop sets all four before reading any
+    bool PendingFlags = false;    // the host's NZCV holds the guest's four flags, not yet in RCPSR
+    bool ExitFlagsPending = false;    // (Comp_ExitTo: the self loop exit's check keeps NZCV, which has the pending
+                                      // flags; its ways out put them in RCPSR)
+    Arm64Gen::ARM64Reg LoopTsReg = Arm64Gen::INVALID_REG;   // LoopMode: a host register the block's guest registers
+                                      // left free, holding the Timestamp's address for the loop's check
+    bool ExitLazyLoop = false;    // (Comp_ExitTo: the self loop exit leaves the flags and the CPSR store out)
+    void FlushFlags();
+    void FlagsTouched() override;
+    bool LazySafe(const FetchedInstr& in);
+    bool DropsPendingFlags(const FetchedInstr& in);
+    u32 LoopFlagsWritten = 0;     // LoopMode: an unconditional instruction has put all four flags in RCPSR (0xF)...
+    bool LoopFlagsEarlyRead = false;  // ... or something read them before
+    bool OptKeepFlags = true;     // NOKEEPFLAGS: a faulted fast memory access's call keeps the host's NZCV, so
+                                  // the guest's flags held there stay valid across fast memory accesses
+    u8* BlockStartRX = nullptr;   // the block being compiled: its entry
+    u32 BlockEntryR15 = 0;        // ... the R15 exits into it store
+    bool R15Stored = false;       // ... and whether its code so far stores R15 (or may: calls, the interpreter)
+    u32 EntrySkip[2] = {0, 0};    // the entry prologue's size in bytes, per CPU (0 without OptFastEntry)
+    void Comp_EntryPrologue();
+    // CodeRegion/CodeCycles (ARM7) or RegionCodeCycles (ARM9) as this block last stored them on every path to here
+    // (KnownCodeValid), so a constant jump storing the same values again can skip it
+    bool KnownCodeValid = false;
+    u64 KnownCodeValue = 0;
+    bool Comp_KnownCodeStore(u64 value);
     u8* RWBase() { return GetWriteableRWPtr() - GetCodeOffset(); }
 
     // MELONDS_JIT_PERFMAP=1: /tmp/perf-<pid>.map for perf, and the blocks' code in /tmp/melonjit-<pid>.code

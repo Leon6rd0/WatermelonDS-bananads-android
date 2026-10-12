@@ -172,6 +172,14 @@ void Compiler::Comp_RetriveFlags(bool retriveCV)
     if (retriveCV && (want & (want - 1)))
     {
         // two or more wanted: all four (the instruction sets them all), in three instructions instead of two each
+        const bool always = Thumb ? CurInstr.Info.Kind != ARMInstrInfo::tk_BCOND : CurInstr.Cond() >= 0xE;
+        if (always && LoopMode)
+            LoopFlagsWritten = 0xF;
+        if (always && OptLazyFlags)
+        {
+            PendingFlags = true;   // (FlushFlags puts them in RCPSR when needed)
+            return;
+        }
         MRS(X0, FIELD_NZCV);
         ANDI2R(RCPSR, RCPSR, 0x0FFFFFFF);
         ORR(RCPSR, RCPSR, W0);
@@ -628,7 +636,8 @@ void Compiler::Comp_Mul_Mla(bool S, bool mla, ARM64Reg rd, ARM64Reg rm, ARM64Reg
     }
     else
     {
-        CLS(W0, rs);
+        if (!OptDead)   // (Comp_AddCycles_CI ignores the register: its result was never used)
+            CLS(W0, rs);
         Comp_AddCycles_CI(mla ? 1 : 0, W0, ArithOption(W0, ST_LSR, 3));
     }
 
@@ -661,7 +670,9 @@ void Compiler::A_Comp_Mul_Long()
     }
     else
     {
-        if (sign)
+        if (OptDead)
+            ;   // (Comp_AddCycles_CI ignores the register: the count was never used)
+        else if (sign)
             CLS(W0, rs);
         else
             CLZ(W0, rs);

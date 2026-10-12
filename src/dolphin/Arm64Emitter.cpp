@@ -392,6 +392,13 @@ static bool WritesNZCV(u32 v)
 
 void ARM64XEmitter::Write32(u32 value)
 {
+  // (not for an instruction whose encoding holds its own address: B/BL, B.cond, CBZ/TBZ, ADR/ADRP, LDR literal;
+  // BL calls FlagsTouched itself, before computing its offset)
+  if (FlagsWatch && (WritesNZCV(value) || (value & 0x1F) == 27)
+      && (value & 0x7C000000) != 0x14000000 && (value & 0x7C000000) != 0x34000000
+      && (value & 0xFF000010) != 0x54000000 && (value & 0x1F000000) != 0x10000000
+      && (value & 0x3B000000) != 0x18000000)
+    FlagsTouched();
   if (WritesNZCV(value))
     FlagsEpoch++;
   std::memcpy(m_rwbase + m_code, &value, sizeof(u32));
@@ -1127,6 +1134,9 @@ void ARM64XEmitter::B(const void* ptr)
 }
 void ARM64XEmitter::BL(const void* ptr)
 {
+  // melonDS: (a call: before its offset is taken, since FlagsTouched may emit code)
+  if (FlagsWatch)
+    FlagsTouched();
   EncodeUnconditionalBranchInst(1, ptr);
 }
 

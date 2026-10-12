@@ -554,6 +554,10 @@ public:
 
   // melonDS: counts the instructions emitted that write the host's NZCV, calls included (Write32)
   u32 FlagsEpoch = 0;
+  // melonDS: with FlagsWatch, FlagsTouched() runs before emitting an instruction that writes NZCV (or may: a
+  // call) or names register 27 in its low five bits (the AArch64 JIT's guest CPSR, written or tested there)
+  bool FlagsWatch = false;
+  virtual void FlagsTouched() {}
   void SetCodePtr(ptrdiff_t ptr);
   void SetCodePtrUnsafe(ptrdiff_t ptr);
   void SetCodeBase(u8* rwbase, u8* rxbase);

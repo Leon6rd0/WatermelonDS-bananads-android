@@ -265,6 +265,49 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
 #endif
     SetCodePtr(0);
 
+    {
+        // patch 0007's code generation improvements: MELONDS_JIT_OLDCODEGEN=1 turns all of them off, or one
+        // MELONDS_JIT_NO<name>=1 each
+        const bool old = getenv("MELONDS_JIT_OLDCODEGEN") && atoi(getenv("MELONDS_JIT_OLDCODEGEN"));
+        OptFastEntry = !old && !getenv("MELONDS_JIT_NOFASTENTRY");
+        OptCondExit = !old && !getenv("MELONDS_JIT_NOCONDEXIT");
+        OptMemAddr = !old && !getenv("MELONDS_JIT_NOMEMADDR");
+        OptCodeStores = !old && !getenv("MELONDS_JIT_NOCODESTORES");
+        OptDead = !old && !getenv("MELONDS_JIT_NODEAD");
+        OptExitStub = !old && !getenv("MELONDS_JIT_NOEXITSTUB");
+        OptDynAddr = OptExitStub && !getenv("MELONDS_JIT_NODYNADDR");
+        OptDynCache = OptDynAddr && !getenv("MELONDS_JIT_NODYNCACHE") && !getenv("MELONDS_JIT_NOLINK");
+        OptExitPC = OptExitStub && !getenv("MELONDS_JIT_NOEXITPC") && !getenv("MELONDS_JIT_NOLINK");   // (ExitCheckPC)
+        OptSelfLoop = OptExitPC && !getenv("MELONDS_JIT_NOSELFLOOP");
+        OptKeepFlags = !old && !getenv("MELONDS_JIT_NOKEEPFLAGS");
+        // LOOPREGS only with MELONDS_JIT_LOOPREGS=1: on an RG DS Plus, HeartGold (USA) goes to a black screen at its
+        // first overworld frame with it (frame 1200 of tools/device/hgquick.sh's walk), and fine with it off alone.
+        // Every test ROM's pictures and RAM were identical with it, so the cause (a loop the tests don't have) is
+        // still to be found: until then it is off.
+        {
+            const char* lr = getenv("MELONDS_JIT_LOOPREGS");
+            OptLoopRegs = OptSelfLoop && OptCondExit && lr && atoi(lr) && !getenv("MELONDS_JIT_NOLOOPREGS");
+        }
+        // (LOOPREGS's parts, to tell them apart: the Timestamp's address in a free register, the check by the
+        // difference's sign, the way round without flags and CPSR, single-register block transfers)
+        LoopNoTs = getenv("MELONDS_JIT_NOLOOPTS");
+        LoopNoSigned = getenv("MELONDS_JIT_NOLOOPSIGNED");
+        LoopNoLazy = LoopNoSigned || getenv("MELONDS_JIT_NOLOOPLAZY");
+        LoopNoXfer = getenv("MELONDS_JIT_NOLOOPXFER");
+        OptLazyFlags = OptKeepFlags && !getenv("MELONDS_JIT_NOLAZYFLAGS");
+        FlagsWatch = OptLazyFlags;
+        OptFoldExit = OptCondExit && !getenv("MELONDS_JIT_NOFOLDEXIT") && !getenv("MELONDS_JIT_NOLINK");
+        // the entry prologue: MOVZ, and a MOVK for each other non-zero halfword of the CPU's fast memory base
+        for (int num = 0; num < 2; num++)
+        {
+            const u64 base = (u64)(uintptr_t)(num == 0 ? NDS.JIT.Memory.FastMem9Start : NDS.JIT.Memory.FastMem7Start);
+            u32 n = 1;
+            for (int hw = 1; hw < 4; hw++)
+                n += ((base >> (16 * hw)) & 0xFFFF) != 0;
+            EntrySkip[num] = OptFastEntry ? 4 * n : 0;
+        }
+    }
+
     for (int i = 0; i < 3; i++)
     {
         JumpToFuncs9[i] = Gen_JumpTo9(i);
@@ -358,6 +401,8 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
         RET();
     }
 
+    // the patched (faulted) fast memory accesses' functions; with OptKeepFlags they keep the host's NZCV
+    const BitSet32 patchSaved = OptKeepFlags ? BitSet32({16, 30}) | CallerSavedPushRegs : BitSet32({30}) | CallerSavedPushRegs;
     for (int consoleType = 0; consoleType < 2; consoleType++)
     {
         for (int num = 0; num < 2; num++)
@@ -379,7 +424,9 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
                     {
                         MOV(W1, rdMapped);
                     }
-                    ABI_PushRegisters(BitSet32({30}) | CallerSavedPushRegs);
+                    if (OptKeepFlags)
+                        MRS(X16, FIELD_NZCV);   // (the host's flags survive the call: they may hold the guest's)
+                    ABI_PushRegisters(patchSaved);
                     if (consoleType == 0)
                     {
                         switch ((8 << size) |  num)
@@ -405,7 +452,9 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
                         }
                     }
                     
-                    ABI_PopRegisters(BitSet32({30}) | CallerSavedPushRegs);
+                    ABI_PopRegisters(patchSaved);
+                    if (OptKeepFlags)
+                        _MSR(FIELD_NZCV, X16);
                     RET();
 
                     for (int signextend = 0; signextend < 2; signextend++)
@@ -413,7 +462,9 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
                         PatchedLoadFuncs[consoleType][num][size][signextend][reg] = GetRXPtr();
                         if (num == 0)
                             MOV(X1, RCPU);
-                        ABI_PushRegisters(BitSet32({30}) | CallerSavedPushRegs);
+                        if (OptKeepFlags)
+                            MRS(X16, FIELD_NZCV);
+                        ABI_PushRegisters(patchSaved);
                         if (consoleType == 0)
                         {
                             switch ((8 << size) |  num)
@@ -438,7 +489,9 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
                             case 9: QuickCallFunction(X3, SlowRead7<u8, 1>); break;
                             }
                         }
-                        ABI_PopRegisters(BitSet32({30}) | CallerSavedPushRegs);
+                        ABI_PopRegisters(patchSaved);
+                        if (OptKeepFlags)
+                            _MSR(FIELD_NZCV, X16);
                         if (size == 32)
                             MOV(rdMapped, W0);
                         else if (signextend)
@@ -462,10 +515,19 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
     SetCodeBase((u8*)GetRWPtr(), (u8*)GetRXPtr());
 
     // DynExit's code base, now that it is known
-    const u64 base = (u64)(uintptr_t)GetRXBase();
     for (int num = 0; num < 2; num++)
+    for (int c = 0; c < 2; c++)
     {
-        u32* p = DynExitBase[num];
+        // (+ the entry prologue's size: a linked entry skips it)
+        const u64 base = (u64)(uintptr_t)GetRXBase() + EntrySkip[num];
+        u32* p = DynExitBase[num][c];
+        if (DynExitLiteral)
+        {
+            memcpy(p, &base, 8);   // (data: the stub loads it)
+            if (DynExitBaseA[num][c])
+                memcpy(DynExitBaseA[num][c], &base, 8);
+            continue;
+        }
         p[0] = 0xD2800000 | ((u32)(base & 0xFFFF) << 5) | 17;                       // movz x17, #.., lsl #0
         for (int hw = 1; hw < 4; hw++)
             p[hw] = 0xF2800000 | (hw << 21) | ((u32)((base >> (16 * hw)) & 0xFFFF) << 5) | 17;  // movk x17, #.., lsl #16*hw
@@ -475,11 +537,21 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
     LinkBlocks = !getenv("MELONDS_JIT_NOLINK");
     if (getenv("MELONDS_JIT_PERFMAP"))
     {
-        char path[64];
-        snprintf(path, sizeof(path), "/tmp/perf-%d.map", (int)getpid());
+        // (MELONDS_JIT_PERFDIR: somewhere else than /tmp, for runs side by side)
+        const char* dir = getenv("MELONDS_JIT_PERFDIR") ? getenv("MELONDS_JIT_PERFDIR") : "/tmp";
+        char path[512];
+        snprintf(path, sizeof(path), "%s/perf-%d.map", dir, (int)getpid());
         PerfMap = fopen(path, "w");
-        snprintf(path, sizeof(path), "/tmp/melonjit-%d.code", (int)getpid());
+        snprintf(path, sizeof(path), "%s/melonjit-%d.code", dir, (int)getpid());
         CodeDump = fopen(path, "wb");
+        // the shared stubs too, named stub_<id>: e9xx/e7xx JumpTo (kind), ec0n ExitCheck, ed0n DynExit, eb00 the
+        // banked register and patched memory functions
+        const u8* order[] = {(u8*)JumpToFuncs9[0], (u8*)JumpToFuncs7[0], (u8*)JumpToFuncs9[1],
+            (u8*)JumpToFuncs7[1], (u8*)JumpToFuncs9[2], (u8*)JumpToFuncs7[2], (u8*)StubsStart[0], (u8*)StubsStart[1],
+            (u8*)StubsStart[2], (u8*)StubsStart[3], (u8*)ReadBanked, GetRXBase()};
+        const u32 ids[] = {0xe900, 0xe700, 0xe901, 0xe701, 0xe902, 0xe702, 0xec00, 0xed00, 0xec01, 0xed01, 0xeb00};
+        for (int i = 0; i < 11; i++)
+            DumpBlock("stub", ids[i], order[i], order[i + 1]);
     }
 }
 
@@ -723,21 +795,99 @@ void Compiler::Comp_BranchSpecialBehaviour(bool taken)
         if (ConstantCycles)
             ADD(RCycles, RCycles, ConstantCycles);
         if (taken)
-            Comp_Exit(LastJumpKnown, LastJumpR15, LastJumpThumb);
+            Comp_Exit(LastJumpKnown, LastJumpR15, LastJumpThumb, LastJumpKnown && JumpR15Deferred);
         else
             Comp_Exit(true, R15, Thumb);    // not taken: on to the next instruction (its R15 is stored)
     }
 }
 
-void Compiler::Comp_Exit(bool known, u32 knownR15, bool thumbAfter)
+void Compiler::Comp_Exit(bool known, u32 knownR15, bool thumbAfter, bool storeR15)
 {
-    // (an exit doesn't come back: the code after it has the host flags the code before it had)
+    // (an exit doesn't come back: the code after it has the host flags the code before it had, and its pending
+    // flags: they go in RCPSR on the exit's way only)
     const u32 epoch = FlagsEpoch;
-    Comp_ExitTo(known, knownR15, thumbAfter);
+    const bool pending = PendingFlags;
+    const bool selfLoop = LinkBlocks && known && OptSelfLoop && storeR15 && !R15Stored && knownR15 == BlockEntryR15
+        && thumbAfter == Thumb;
+    // the way round a LoopMode loop that puts all four flags in RCPSR before reading any: they needn't go in
+    // RCPSR (nor RCPSR in memory: only the interpreter and the loop read it, and CPSRDirty is set past the loop's
+    // start), only on the ways out, from x1 (the check overwrites NZCV)
+    ExitLazyLoop = selfLoop && LoopMode && OptLazyFlags && !LoopNoLazy && !LoopFlagsEarlyRead && LoopFlagsWritten == 0xF;
+    ExitFlagsPending = pending && ExitLazyLoop;
+    if (ExitFlagsPending)
+        PendingFlags = false;   // (the loop's check leaves NZCV as it is)
+    else
+        FlushFlags();
+    Comp_ExitTo(known, knownR15, thumbAfter, storeR15);
+    PendingFlags = pending;
+    ExitFlagsPending = ExitLazyLoop = false;
     FlagsEpoch = epoch;
 }
 
-void Compiler::Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter)
+void Compiler::FlushFlags()
+{
+    // the pending flags into RCPSR, as Comp_RetriveFlags does
+    if (!PendingFlags)
+        return;
+    PendingFlags = false;
+    MRS(X17, FIELD_NZCV);
+    ANDI2R(RCPSR, RCPSR, 0x0FFFFFFF);
+    ORR(RCPSR, RCPSR, W17);
+}
+
+void Compiler::FlagsTouched()
+{
+    // (the emitter, before an instruction that changes NZCV or touches RCPSR)
+    if (PendingFlags)
+        FlushFlags();
+}
+
+bool Compiler::DropsPendingFlags(const FetchedInstr& in)
+{
+    // an unconditional arithmetic instruction that reads no flags, sets two or more (so all four go in RCPSR from
+    // NZCV, Comp_RetriveFlags) and doesn't jump
+    if (__builtin_popcount(in.SetFlags & 0xF) < 2 || (in.Info.ReadFlags & 0xF) || (in.Info.DstRegs & (1 << 15)))
+        return false;
+    const u16 k = in.Info.Kind;
+    if (Thumb)
+        return k == ARMInstrInfo::tk_ADD_REG_ || k == ARMInstrInfo::tk_SUB_REG_ || k == ARMInstrInfo::tk_ADD_IMM_
+            || k == ARMInstrInfo::tk_SUB_IMM_ || k == ARMInstrInfo::tk_CMP_IMM || k == ARMInstrInfo::tk_ADD_IMM
+            || k == ARMInstrInfo::tk_SUB_IMM || k == ARMInstrInfo::tk_NEG_REG || k == ARMInstrInfo::tk_CMP_REG
+            || k == ARMInstrInfo::tk_CMN_REG || k == ARMInstrInfo::tk_CMP_HIREG;
+    if (in.Cond() != 0xE)
+        return false;
+    return (k >= ARMInstrInfo::ak_SUB_REG_LSL_IMM_S && k <= ARMInstrInfo::ak_SUB_IMM_S)
+        || (k >= ARMInstrInfo::ak_RSB_REG_LSL_IMM_S && k <= ARMInstrInfo::ak_RSB_IMM_S)
+        || (k >= ARMInstrInfo::ak_ADD_REG_LSL_IMM_S && k <= ARMInstrInfo::ak_ADD_IMM_S)
+        || (k >= ARMInstrInfo::ak_CMP_REG_LSL_IMM && k <= ARMInstrInfo::ak_CMP_IMM)
+        || (k >= ARMInstrInfo::ak_CMN_REG_LSL_IMM && k <= ARMInstrInfo::ak_CMN_IMM);
+}
+
+bool Compiler::LazySafe(const FetchedInstr& in)
+{
+    // pending flags may stay pending over this instruction: compiled, reads no flags (or is an immediate branch,
+    // which checks them on the host's flags) and only touches NZCV/RCPSR in ways the emitter's hook sees
+    const u16 k = in.Info.Kind;
+    if (!CanCompile(Thumb, k))
+        return false;
+    if (Thumb)
+    {
+        if (k == ARMInstrInfo::tk_BCOND || k == ARMInstrInfo::tk_B)
+            return true;
+        if (LoopMode && !LoopNoXfer && (k == ARMInstrInfo::tk_PUSH || k == ARMInstrInfo::tk_POP || k == ARMInstrInfo::tk_LDMIA
+            || k == ARMInstrInfo::tk_STMIA))
+            return true;   // (in a LoopMode block only one register, not PC: a single access, LoopBlock)
+        return k < ARMInstrInfo::tk_PUSH && !(in.Info.ReadFlags & 0xF);
+    }
+    if ((k == ARMInstrInfo::ak_B || k == ARMInstrInfo::ak_BL) && in.Cond() != 0xF)
+        return true;
+    if (in.Cond() < 0xE || (in.Info.ReadFlags & 0xF))
+        return false;
+    return k < ARMInstrInfo::ak_SMLAxy || k == ARMInstrInfo::ak_CLZ
+        || (k >= ARMInstrInfo::ak_STR_REG_LSL && k <= ARMInstrInfo::ak_LDRSH_POST_IMM && !(k >= ARMInstrInfo::ak_LDRD_REG && k <= ARMInstrInfo::ak_STRD_POST_IMM));
+}
+
+void Compiler::Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter, bool storeR15)
 {
     if (!LinkBlocks)
     {
@@ -745,24 +895,144 @@ void Compiler::Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter)
         return;
     }
 
-    if (!known)
+    // RCPSR as in memory (nothing in this block changed it: CPSR is in memory at every block's entry) needs no store
+    const int c = (OptExitStub && !CPSRDirty) ? 0 : 1;
+
+    if (!known && LastJumpViaFunc && OptDynCache)
     {
-        B(DynExit[Num]);
+        // DYNCACHE: the target's key (address | T, in W4) against the one this exit learnt; the same: ExitCheck and
+        // the slot, linked to that block; else DynExitA, or the first time, ExitCheck and back to the loop asking
+        // ARM_Dispatch to link the slot (Link learns the key then)
+        u32* litRW = nullptr;
+        u8* litRX = nullptr;
+        FixupBranch learnt;
+        {
+            // ldr w1, <key>: the key word comes after the slot, below
+            litRW = (u32*)GetWriteableRWPtr();
+            litRX = (u8*)GetRXPtr();
+            Write32(0x18000000 | 1);
+        }
+        CMP(W4, W1);
+        FixupBranch miss = B(CC_NEQ);
+        BL(ExitCheck[Num][c]);
+        u8* slot = GetWriteableRWPtr();
+        u8* slotRX = (u8*)GetRXPtr();
+        SwapCodeRegion();
+        u8* learnPath = (u8*)GetRXPtr();
+        SwapCodeRegion();
+        B(learnPath);
+        u8* keyRX = (u8*)GetRXPtr();
+        Write32(2);   // (no key has bit 1 set without bit 0: a Thumb key has bit 0, an ARM one neither)
+        *litRW |= (u32)((keyRX - litRX) / 4) << 5;
+        SetJumpTarget(miss);
+        CMP(W1, 2);
+        FixupBranch learn = B(CC_EQ);
+        B(DynExitA[Num][c]);
+        SetJumpTarget(learn);
+        BL(ExitCheck[Num][c]);
+        B(learnPath);
+        LinkSlots[(u32)(slotRX - GetRXBase())] = {*(u32*)slot, 0, Num, (u32)(keyRX - GetRXBase())};
+
+        // the learn path (the slot's until linked, and the first miss's): link the slot to the block the loop
+        // dispatches next
+        SwapCodeRegion();
+        MOVP2R(X16, slotRX);
+        MOVP2R(X17, &melonds_jit_link[0]);
+        STP(INDEX_SIGNED, X16, RCPU, X17, 0);
+        QuickTailCall(X16, ARM_Ret);
+        FlushIcacheSection(learnPath, (u8*)GetRXPtr());
+        SwapCodeRegion();
         return;
     }
 
-    // the checks (ExitCheck), then the slot: a B to its link path in the far region, until ARM_Dispatch links it
-    BL(ExitCheck[Num]);
+    if (!known)
+    {
+        B((LastJumpViaFunc ? DynExitA : DynExit)[Num][c]);
+        return;
+    }
+
+    // A loop back to this block's own start (with R15 in memory still the block's: nothing in it stores R15, so
+    // it is the one its entry had): ExitCheck's work inline, then the slot, linked from the start, and no R15
+    // store on the way round. Back to the loop stores R15 first.
+    const bool selfLoop = OptSelfLoop && storeR15 && !R15Stored && knownR15 == BlockEntryR15 && thumbAfter == Thumb;
+    // the pending flags into RCPSR, on a way out of the loop
+    auto flagsOut = [&]()
+    {
+        if (ExitFlagsPending)
+        {
+            MRS(X17, FIELD_NZCV);
+            ANDI2R(RCPSR, RCPSR, 0x0FFFFFFF);
+            ORR(RCPSR, RCPSR, W17);
+        }
+    };
+    FixupBranch stop, late;
+    if (selfLoop)
+    {
+        LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, StopExecution));
+        stop = CBNZ(W0);
+        ARM64Reg ts = LoopMode && LoopTsReg != INVALID_REG ? LoopTsReg : X16;
+        if (ts == X16)
+            MOVP2R(X16, Num ? &NDS.ARM7Timestamp : &NDS.ARM9Timestamp);
+        LDP(INDEX_SIGNED, X17, X0, ts, 0);
+        Write32(0x8B200000 | (28 << 16) | (6 << 13) | (17 << 5) | 17);   // add x17, x17, w28, sxtw
+        STR(INDEX_UNSIGNED, X17, ts, 0);
+        MOVI2R(RCycles, 0);
+        if (LoopMode && !LoopNoSigned)
+        {
+            // Timestamp >= Target without touching NZCV (both far below 2^63): bit 63 of their difference
+            SUB(X0, X17, X0);
+            late = TBZ(X0, 63);
+        }
+        else
+        {
+            CMP(X17, X0);
+            late = B(CC_HS);
+        }
+        if (c && !ExitLazyLoop)
+            STR(INDEX_UNSIGNED, RCPSR, RCPU, offsetof(ARM, CPSR));
+    }
+    else
+    {
+        // the checks (ExitCheck), then the slot: a B to its link path in the far region, until ARM_Dispatch links
+        // it. With storeR15, ExitCheckPC first stores the R15 in the word after the slot.
+        BL(storeR15 ? ExitCheckPC[Num][c] : ExitCheck[Num][c]);
+    }
     u8* slot = GetWriteableRWPtr();
     u8* slotRX = (u8*)GetRXPtr();
     SwapCodeRegion();
     u8* linkPath = (u8*)GetRXPtr();
     SwapCodeRegion();
     B(linkPath);
+    if (storeR15 && !selfLoop)
+        Write32(knownR15);   // (data, never executed: the slot before it is a B)
     LinkSlots[(u32)(slotRX - GetRXBase())] = {*(u32*)slot, knownR15, Num | (thumbAfter ? 2u : 0u)};
+    if (selfLoop)
+    {
+        // linked now, as Link would (UnlinkBlock puts the link path back when the block goes); in LoopMode past
+        // the entry's register loads, with the registers where they are
+        const u8* entry = LoopMode ? LoopBodyRX : BlockStartRX + EntrySkip[Num];
+        *(u32*)slot = 0x14000000 | ((u32)((entry - slotRX) / 4) & 0x3FFFFFF);
+        LinkedTo[(u32)(BlockStartRX - GetRXBase())].push_back((u32)(slotRX - GetRXBase()));
+        SetJumpTarget(stop);
+        SetJumpTarget(late);
+        flagsOut();
+        if (LoopMode)
+            RegCache.PrepareExit();
+        MOVI2R(W0, knownR15);
+        STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
+        QuickTailCall(X16, ARM_Ret);
+    }
 
     // the link path: ask ARM_Dispatch to link the slot to the block the loop dispatches next, then back to it
     SwapCodeRegion();
+    if (selfLoop)
+    {
+        flagsOut();
+        if (LoopMode)
+            RegCache.PrepareExit();
+        MOVI2R(W0, knownR15);   // (not stored on the way here)
+        STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
+    }
     MOVP2R(X16, slotRX);
     MOVP2R(X17, &melonds_jit_link[0]);
     STP(INDEX_SIGNED, X16, RCPU, X17, 0);
@@ -778,18 +1048,45 @@ void Compiler::Gen_ExitStubs(int num)
     // Cycles = 0, and on (a return to the exit's slot) while Timestamp < Target. Back to the loop is a return
     // to ARM_Ret, which keeps the return stack in step.
     u64* ts = num ? &NDS.ARM7Timestamp : &NDS.ARM9Timestamp;   // its Target is the next u64
-    ExitCheck[num] = GetRXPtr();
+
+    // the shared part: Timestamp += Cycles, Cycles = 0, to *stop/*late when the loop has to take over
+    auto checks = [&](FixupBranch& stop, FixupBranch& late)
     {
         LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, StopExecution));
-        FixupBranch stop = CBNZ(W0);
+        stop = CBNZ(W0);
         MOVP2R(X16, ts);
         LDP(INDEX_SIGNED, X17, X0, X16, 0);
-        SXTW(X1, RCycles);
-        ADD(X17, X17, X1);
+        if (OptExitStub)
+            Write32(0x8B200000 | (28 << 16) | (6 << 13) | (17 << 5) | 17);   // add x17, x17, w28, sxtw
+        else
+        {
+            SXTW(X1, RCycles);
+            ADD(X17, X17, X1);
+        }
         STR(INDEX_UNSIGNED, X17, X16, 0);
         MOVI2R(RCycles, 0);
         CMP(X17, X0);
-        FixupBranch late = B(CC_HS);
+        late = B(CC_HS);
+    };
+    // back to the loop from a BL'd stub: x30 = ARM_Ret from a literal, and a return there
+    auto retToLoop = [&]()
+    {
+        const bool pad = ((uintptr_t)GetRXPtr() + 8) & 7;
+        Write32(0x58000000 | ((pad ? 3 : 2) << 5) | 30);   // ldr x30, <the literal below>
+        RET();
+        if (pad)
+            Write32(0xD503201F);
+        const u64 ret = (u64)(uintptr_t)ARM_Ret;
+        Write32((u32)ret);
+        Write32((u32)(ret >> 32));
+    };
+
+    StubsStart[num * 2] = GetRXPtr();
+    if (!OptExitStub)
+    {
+        ExitCheck[num][0] = ExitCheck[num][1] = GetRXPtr();
+        FixupBranch stop, late;
+        checks(stop, late);
         STR(INDEX_UNSIGNED, RCPSR, RCPU, offsetof(ARM, CPSR));   // (the next block reads it from memory)
         RET();
         SetJumpTarget(stop);
@@ -797,36 +1094,74 @@ void Compiler::Gen_ExitStubs(int num)
         MOVP2R(X30, (void*)ARM_Ret);
         RET();
     }
+    else
+    {
+        for (int c = 1; c >= 0; c--)
+        {
+            // ExitCheckPC: R15 from the word after the exit's slot (x30 points to the slot), then ExitCheck
+            ExitCheckPC[num][c] = GetRXPtr();
+            LDR(INDEX_UNSIGNED, W0, X30, 4);
+            STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
+            ExitCheck[num][c] = GetRXPtr();
+            FixupBranch stop, late;
+            checks(stop, late);
+            if (c)
+                STR(INDEX_UNSIGNED, RCPSR, RCPU, offsetof(ARM, CPSR));   // (the next block reads it from memory)
+            RET();
+            SetJumpTarget(stop);
+            SetJumpTarget(late);
+            retToLoop();
+        }
+    }
 
     // DynExit (a B from an exit whose target is only known at run time, in R15 and the CPSR's T bit): the same
     // checks, then the block from FastBlockLookup as the loop finds it: instrAddr = R15 - (Thumb ? 2 : 4); outside
     // FastBlockLookupStart/Size, back to the loop (it sets the region up); the block is
     // FastBlockLookup[(instrAddr - Start) / 2] when that entry's upper half is (instrAddr | Num), else back (to
     // compile it)
-    DynExit[num] = GetRXPtr();
+    StubsStart[num * 2 + 1] = GetRXPtr();
+    DynExitLiteral = OptExitStub;
+    for (int a = 0; a < (OptDynAddr ? 2 : 1); a++)
+    for (int c = 1; c >= (OptExitStub ? 0 : 1); c--)
     {
-        LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, StopExecution));
-        FixupBranch stop = CBNZ(W0);
-        MOVP2R(X16, ts);
-        LDP(INDEX_SIGNED, X17, X0, X16, 0);
-        SXTW(X1, RCycles);
-        ADD(X17, X17, X1);
-        STR(INDEX_UNSIGNED, X17, X16, 0);
-        MOVI2R(RCycles, 0);
-        CMP(X17, X0);
-        FixupBranch late = B(CC_HS);
-        STR(INDEX_UNSIGNED, RCPSR, RCPU, offsetof(ARM, CPSR));
+        (a ? DynExitA : DynExit)[num][c] = GetRXPtr();
+        FixupBranch stop, late;
+        checks(stop, late);
+        if (c)
+            STR(INDEX_UNSIGNED, RCPSR, RCPU, offsetof(ARM, CPSR));
 
-        LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
-        UBFX(W1, RCPSR, 5, 1);
-        MOVI2R(W2, 4);
-        SUB(W1, W2, W1, ArithOption(W1, ST_LSL, 1));
-        SUB(W0, W0, W1);
-        LDR(INDEX_UNSIGNED, W16, RCPU, offsetof(ARM, FastBlockLookupStart));
-        SUB(W17, W0, W16);
-        LDR(INDEX_UNSIGNED, W16, RCPU, offsetof(ARM, FastBlockLookupSize));
-        CMP(W17, W16);
-        FixupBranch outside = B(CC_HS);
+        if (!a)
+        {
+            LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
+            UBFX(W1, RCPSR, 5, 1);
+        }
+        FixupBranch outside;
+        if (OptExitStub)
+        {
+            static_assert(offsetof(ARM, FastBlockLookupSize) == offsetof(ARM, FastBlockLookupStart) + 4, "lookup");
+            if (a)
+                ANDI2R(W0, W4, ~1);   // (R15 - (Thumb ? 2 : 4), as the JumpTo function left it, | 1 for Thumb)
+            else
+            {
+                SUB(W0, W0, 4);
+                ADD(W0, W0, W1, ArithOption(W1, ST_LSL, 1));
+            }
+            LDP(INDEX_SIGNED, W16, W1, RCPU, offsetof(ARM, FastBlockLookupStart));
+            SUB(W17, W0, W16);
+            CMP(W17, W1);
+            outside = B(CC_HS);
+        }
+        else
+        {
+            MOVI2R(W2, 4);
+            SUB(W1, W2, W1, ArithOption(W1, ST_LSL, 1));
+            SUB(W0, W0, W1);
+            LDR(INDEX_UNSIGNED, W16, RCPU, offsetof(ARM, FastBlockLookupStart));
+            SUB(W17, W0, W16);
+            LDR(INDEX_UNSIGNED, W16, RCPU, offsetof(ARM, FastBlockLookupSize));
+            CMP(W17, W16);
+            outside = B(CC_HS);
+        }
         LDR(INDEX_UNSIGNED, X16, RCPU, offsetof(ARM, FastBlockLookup));
         LSR(W17, W17, 1);
         LDR(X16, X16, ArithOption(X17, true));
@@ -834,11 +1169,21 @@ void Compiler::Gen_ExitStubs(int num)
             ORRI2R(W0, W0, 1);
         CMP(X0, X16, ArithOption(X16, ST_LSR, 32));
         FixupBranch miss = B(CC_NEQ);
-        // the blocks' code base (GetRXBase() once the constructor has moved it past the stubs): four
-        // instructions that the constructor fills in then (MOVZ/MOVK into X17)
-        DynExitBase[num] = (u32*)GetWriteableRWPtr();
-        for (int i = 0; i < 4; i++)
-            Write32(0xD503201F);
+        u32* lit = nullptr;
+        if (OptExitStub)
+        {
+            // the blocks' code base (GetRXBase() once the constructor has moved it past the stubs): a literal
+            // after this stub that the constructor fills in then
+            lit = (u32*)GetWriteableRWPtr();
+            Write32(0x58000000 | 17);   // ldr x17, <literal>: offset set below
+        }
+        else
+        {
+            // ... or four instructions that the constructor fills in then (MOVZ/MOVK into X17)
+            DynExitBase[num][c] = (u32*)GetWriteableRWPtr();
+            for (int i = 0; i < 4; i++)
+                Write32(0xD503201F);
+        }
         ADD(X16, X17, W16, ArithOption(W16));   // + the entry's offset (uxtw)
         BR(X16);
         SetJumpTarget(stop);
@@ -846,15 +1191,128 @@ void Compiler::Gen_ExitStubs(int num)
         SetJumpTarget(outside);
         SetJumpTarget(miss);
         QuickTailCall(X16, ARM_Ret);
+        if (lit)
+        {
+            if (((uintptr_t)GetRXPtr()) & 7)
+                Write32(0xD503201F);
+            u32*& base = (a ? DynExitBaseA : DynExitBase)[num][c];
+            base = (u32*)GetWriteableRWPtr();
+            *lit |= (u32)(((u8*)base - (u8*)lit) / 4) << 5;
+            Write32(0);
+            Write32(0);
+        }
     }
+    if (!OptExitStub)
+    {
+        DynExit[num][0] = DynExit[num][1];
+        DynExitBase[num][0] = DynExitBase[num][1];
+    }
+}
+
+void Compiler::Comp_FoldTakenExit(bool notTakenCycles)
+{
+    // A conditional immediate branch ending the block (FoldCondExit), its taken way: what the block's end does
+    // for it, here. The block's constant cycles are known: the not taken way's (Comp_AddCycles_C(true), when
+    // notTakenCycles) are the last to come, and both ways add all of them.
+    const s32 c = Num ? NDS.ARM7MemTimings[CurInstr.CodeCycles][Thumb ? 1 : 3]
+        : ((R15 & 0x2) ? 0 : CurInstr.CodeCycles);
+    const u32 total = ConstantCycles + (notTakenCycles ? c : 0) + FoldJumpCycles;
+    const bool self = OptSelfLoop && LinkBlocks && JumpR15Deferred && !R15Stored && LastJumpR15 == BlockEntryR15
+        && LastJumpThumb == Thumb;
+    if (!(LoopMode && self))
+    {
+        // (the stores the block's end makes: its RegCache.Flush, or in LoopMode PrepareExit)
+        BitSet16 dirty(RegCache.DirtyRegs);
+        for (int reg : dirty)
+            SaveReg(reg, RegCache.Mapping[reg]);
+    }
+    if (total)
+        ADD(RCycles, RCycles, total);
+    Comp_Exit(true, LastJumpR15, LastJumpThumb, JumpR15Deferred);
+}
+
+bool Compiler::LoopBlock(FetchedInstr instrs[], int instrsCount)
+{
+    // LoopMode: the block ends in an immediate branch back to its own start (the self loop exit, inline), and
+    // nothing in it unloads guest registers or needs R15 in one: compiled instructions only (no interpreter), no
+    // block transfers, MSR/MRS or jumps through registers, no R15 operand, no branch followed when taken (its
+    // R15 store); single memory accesses keep their registers loaded round a slow call (PushRegs, no unloading)
+    if (!OptLoopRegs || !LinkBlocks)
+        return false;
+    const FetchedInstr& last = instrs[instrsCount - 1];
+    u32 target;
+    if (Thumb)
+    {
+        if (last.Info.Kind == ARMInstrInfo::tk_BCOND)
+            target = last.Addr + 4 + ((s32)(last.Instr << 24) >> 23);
+        else if (last.Info.Kind == ARMInstrInfo::tk_B)
+            target = last.Addr + 4 + ((s32)((last.Instr & 0x7FF) << 21) >> 20);
+        else
+            return false;
+    }
+    else
+    {
+        if ((last.Info.Kind != ARMInstrInfo::ak_B && last.Info.Kind != ARMInstrInfo::ak_BL) || last.Cond() == 0xF)
+            return false;
+        target = last.Addr + 8 + ((s32)(last.Instr << 8) >> 6);
+    }
+    if (target != instrs[0].Addr || (last.BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken)))
+        return false;
+    for (int i = 0; i < instrsCount; i++)
+    {
+        const FetchedInstr& in = instrs[i];
+        const u16 k = in.Info.Kind;
+        if (!CanCompile(Thumb, k) || (in.BranchFlags & branch_FollowCondTaken))
+            return false;
+        const bool immBranch = Thumb ? (k == ARMInstrInfo::tk_BCOND || k == ARMInstrInfo::tk_B)
+            : ((k == ARMInstrInfo::ak_B || k == ARMInstrInfo::ak_BL) && in.Cond() != 0xF);
+        if (((in.Info.SrcRegs | in.Info.DstRegs) & (1 << 15)) && !immBranch)
+            return false;
+        // (a Thumb block transfer of one register, PC not among them, is a single access when the register is
+        // loaded, as all are here: Comp_MemAccessBlock's first case)
+        const bool single = Thumb && !LoopNoXfer && __builtin_popcount((in.Instr & 0xFF)
+            | (((k == ARMInstrInfo::tk_PUSH || k == ARMInstrInfo::tk_POP) && (in.Instr & 0x100)) ? 0x100 : 0)) == 1;
+        if (Thumb ? (((k == ARMInstrInfo::tk_PUSH || k == ARMInstrInfo::tk_POP || k == ARMInstrInfo::tk_LDMIA
+                || k == ARMInstrInfo::tk_STMIA) && !(single && !(in.Info.DstRegs & (1 << 15))))
+                || k == ARMInstrInfo::tk_BL_LONG_1 || k == ARMInstrInfo::tk_BL_LONG_2)
+            : (k == ARMInstrInfo::ak_LDM || k == ARMInstrInfo::ak_STM || k == ARMInstrInfo::ak_MSR_IMM
+                || k == ARMInstrInfo::ak_MSR_REG || k == ARMInstrInfo::ak_MRS || k == ARMInstrInfo::ak_BLX_IMM))
+            return false;
+    }
+    return true;
+}
+
+void Compiler::Comp_EntryPrologue()
+{
+    // The entry the runtime dispatches to: x26 = the CPU's fast memory base, in EntrySkip[Num] bytes (the same for
+    // all its blocks). Exits that go straight on into a block (link slots, DynExit) enter past it: x26 is
+    // callee-saved and only blocks of the same CPU set it, so it still holds the base there.
+    const u64 base = (u64)(uintptr_t)(Num == 0 ? NDS.JIT.Memory.FastMem9Start : NDS.JIT.Memory.FastMem7Start);
+    Write32(0xD2800000 | ((u32)(base & 0xFFFF) << 5) | 26);                          // movz x26, #.., lsl #0
+    for (int hw = 1; hw < 4; hw++)
+        if ((base >> (16 * hw)) & 0xFFFF)
+            Write32(0xF2800000 | (hw << 21) | ((u32)((base >> (16 * hw)) & 0xFFFF) << 5) | 26);   // movk x26, #.., lsl #16*hw
 }
 
 void Compiler::Link(u8* slotRX, ARM* cpu, u8* entry)
 {
+    entry += EntrySkip[cpu->Num];   // (past the entry prologue)
     const u32 off = (u32)(slotRX - GetRXBase());
     auto it = LinkSlots.find(off);
-    if (it == LinkSlots.end() || it->second.r15 != cpu->R[15]
-        || it->second.num != (cpu->Num | ((cpu->CPSR & 0x20) ? 2u : 0u)))
+    if (it == LinkSlots.end())
+        return;
+    if (it->second.lit)
+    {
+        // a DYNCACHE slot: it learns the key of the block it goes to, the one the loop dispatches now
+        if (it->second.num != cpu->Num)
+            return;
+        const bool thumb = cpu->CPSR & 0x20;
+        const u32 key = (cpu->R[15] - (thumb ? 2 : 4)) | (thumb ? 1 : 0);
+        NDS.JIT.JitEnableWrite();
+        *(u32*)(RWBase() + it->second.lit) = key;
+        NDS.JIT.JitEnableExecute();
+    }
+    else if (it->second.r15 != cpu->R[15] || it->second.num != (cpu->Num | ((cpu->CPSR & 0x20) ? 2u : 0u)))
         return;
     const s64 d = ((s64)(entry - GetRXBase()) - (s64)off) / 4;
     if (d < -(1 << 25) || d >= (1 << 25))
@@ -864,7 +1322,7 @@ void Compiler::Link(u8* slotRX, ARM* cpu, u8* entry)
     *slot = 0x14000000 | ((u32)d & 0x3FFFFFF);
     NDS.JIT.JitEnableExecute();
     FlushIcacheSection((u8*)slotRX, (u8*)slotRX + 4);
-    LinkedTo[(u32)(entry - GetRXBase())].push_back(off);
+    LinkedTo[(u32)(entry - EntrySkip[cpu->Num] - GetRXBase())].push_back(off);   // (keyed by the block's entry)
 }
 
 void Compiler::UnlinkBlock(JitBlockEntry entry)
@@ -909,6 +1367,12 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 
     JitBlockEntry res = (JitBlockEntry)GetRXPtr();
     const ptrdiff_t farStart = OtherCodeRegion;
+    BlockStartRX = (u8*)res;
+    BlockEntryR15 = instrs[0].Addr + (thumb ? 2 : 4);
+    R15Stored = false;
+    PendingFlags = false;
+    LoopFlagsWritten = 0;
+    LoopFlagsEarlyRead = false;
 
     Thumb = thumb;
     Num = cpu->Num;
@@ -918,8 +1382,39 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     CPSRDirty = false;
     InvalidateHostFlags();
 
-    if (hasMemInstr)
+    KnownCodeValid = false;
+    if (OptFastEntry)
+        Comp_EntryPrologue();
+    else if (hasMemInstr)
         MOVP2R(RMemBase, Num == 0 ? NDS.JIT.Memory.FastMem9Start : NDS.JIT.Memory.FastMem7Start);
+
+    LoopMode = LoopBlock(instrs, instrsCount);
+    if (LoopMode)
+    {
+        // every guest register the block uses in a host register from here on, none ever unloaded; all count as
+        // dirty, so every way out of the block stores them (their memory copies go stale round the loop)
+        u16 used = 0, written = 0;
+        for (int i = 0; i < instrsCount; i++)
+        {
+            used |= instrs[i].Info.SrcRegs | instrs[i].Info.DstRegs;
+            written |= instrs[i].Info.DstRegs;
+        }
+        for (int reg : BitSet16(used & 0x7FFF))
+            RegCache.LoadRegister(reg, true);
+        RegCache.DirtyRegs = written & 0x7FFF;
+        // a callee-saved host register left free: the Timestamp's address for the loop's check
+        LoopTsReg = INVALID_REG;
+        for (int r = W25; r >= W19 && !LoopNoTs; r--)
+            if (!(RegCache.NativeRegsUsed & (1u << r)))
+            {
+                LoopTsReg = EncodeRegTo64((ARM64Reg)r);
+                MOVP2R(LoopTsReg, Num ? &NDS.ARM7Timestamp : &NDS.ARM9Timestamp);
+                break;
+            }
+        LoopBodyRX = (u8*)GetRXPtr();
+        if (OptLazyFlags)
+            CPSRDirty = true;   // (the way round may leave RCPSR out of memory: every exit stores it)
+    }
 
     for (int i = 0; i < instrsCount; i++)
     {
@@ -927,6 +1422,8 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
         R15 = CurInstr.Addr + (Thumb ? 4 : 8);
         CodeRegion = R15 >> 24;
         LastJumpKnown = false;
+        JumpR15Deferred = false;
+        LastJumpViaFunc = false;
 
         CompileFunc comp = Thumb
             ? T_Comp[CurInstr.Info.Kind]
@@ -934,19 +1431,49 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 
         Exit = i == (instrsCount - 1) || (CurInstr.BranchFlags & branch_FollowCondNotTaken);
 
+        const u16 k0 = CurInstr.Info.Kind;
+        if (LoopMode && (CurInstr.Info.ReadFlags & 0xF) && LoopFlagsWritten != 0xF)
+            LoopFlagsEarlyRead = true;
+        if (PendingFlags && DropsPendingFlags(CurInstr))
+            PendingFlags = false;   // (this instruction puts all four in RCPSR, by the same way, before anything
+                                    // can read them: the pending ones would only be overwritten)
+        if (PendingFlags && !LazySafe(CurInstr))
+            FlushFlags();
+
         //printf("%x instr %x regs: r%x w%x n%x flags: %x %x %x\n", R15, CurInstr.Instr, CurInstr.Info.SrcRegs, CurInstr.Info.DstRegs, CurInstr.Info.ReadFlags, CurInstr.Info.NotStrictlyNeeded, CurInstr.Info.WriteFlags, CurInstr.SetFlags);
 
         bool isConditional = Thumb ? CurInstr.Info.Kind == ARMInstrInfo::tk_BCOND : CurInstr.Cond() < 0xE;
-        if (comp == NULL || (CurInstr.BranchFlags & branch_FollowCondTaken) || (i == instrsCount - 1 && (!CurInstr.Info.Branches() || isConditional)))
+        const bool isLast = i == instrsCount - 1;
+        const bool followCond = CurInstr.BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken);
+        // OptExitPC: a constant jump's exit stores R15 itself (Comp_JumpTo leaves it) when the exit is sure to be
+        // a known one: the taken way of a branch followed when not taken, or the block's end, unconditional or
+        // (OptCondExit) with an exit each way
+        ExitR15Deferrable = OptExitPC && LinkBlocks && ((CurInstr.BranchFlags & branch_FollowCondNotTaken)
+            || (isLast && (!isConditional || (OptCondExit && !followCond))));
+        // ... and so does the not-taken exit of a conditional immediate branch ending the block: nothing in
+        // between reads R15 (no call), so it needn't be stored before it
+        LastNotTakenR15Deferred = ExitR15Deferrable && OptCondExit && isLast && isConditional && !followCond && comp
+            && (Thumb ? CurInstr.Info.Kind == ARMInstrInfo::tk_BCOND
+                      : (CurInstr.Info.Kind == ARMInstrInfo::ak_B || CurInstr.Info.Kind == ARMInstrInfo::ak_BL));
+        FoldCondExit = OptFoldExit && isLast && isConditional && !followCond && comp
+            && (Thumb ? CurInstr.Info.Kind == ARMInstrInfo::tk_BCOND
+                      : (CurInstr.Info.Kind == ARMInstrInfo::ak_B || CurInstr.Info.Kind == ARMInstrInfo::ak_BL));
+        FoldActive = false;
+        if (comp == NULL || (CurInstr.BranchFlags & branch_FollowCondTaken) || (isLast && (!CurInstr.Info.Branches() || isConditional)))
         {
-            MOVI2R(W0, R15);
-            STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
+            if (!LastNotTakenR15Deferred)
+            {
+                MOVI2R(W0, R15);
+                STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, R[15]));
+                R15Stored = true;
+            }
             if (comp == NULL)
             {
                 MOVI2R(W0, CurInstr.Instr);
                 STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, CurInstr));
             }
-            if (Num == 0)
+            // (an ARM9 instruction's CodeCycles is read only by the interpreter, which a compiled one doesn't call)
+            if (Num == 0 && (comp == NULL || !OptDead))
             {
                 MOVI2R(W0, (s32)CurInstr.CodeCycles);
                 STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, CodeCycles));
@@ -958,6 +1485,25 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
             SaveCycles();
             SaveCPSR();
             RegCache.Flush();
+            KnownCodeValid = false;   // (the interpreter may jump)
+            R15Stored = true;
+        }
+        else if (LoopMode)
+        {
+            // (RegCache.Prepare without its loading and unloading: everything is loaded)
+            BitSet16 invalidated(RegCache.LiteralsLoaded & CurInstr.Info.DstRegs);
+            for (int reg : invalidated)
+                RegCache.UnloadLiteral(reg);
+        }
+        else if (OptDead && !Thumb && isConditional
+            && (CurInstr.Info.Kind == ARMInstrInfo::ak_B || CurInstr.Info.Kind == ARMInstrInfo::ak_BL))
+        {
+            // a conditional B/BL "writes" R15, so the cache would load R15's value into a host register (the
+            // instruction's old value, for the way it isn't taken) that nothing reads: the branch uses the constant
+            const u16 dst = instrs[i].Info.DstRegs;
+            instrs[i].Info.DstRegs &= ~(1 << 15);
+            RegCache.Prepare(Thumb, i);
+            instrs[i].Info.DstRegs = dst;
         }
         else
             RegCache.Prepare(Thumb, i);
@@ -1012,7 +1558,17 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 
                 Comp_BranchSpecialBehaviour(true);
 
-                if (cond < 0xE)
+                if (cond < 0xE && FoldCondExit)
+                {
+                    // the taken way's exit here, this way goes on to the not taken one
+                    Comp_FoldTakenExit(IrregularCycles);
+                    FoldActive = true;
+                    SetJumpTarget(skipExecute);
+                    if (IrregularCycles)
+                        Comp_AddCycles_C(true);
+                    Comp_BranchSpecialBehaviour(false);
+                }
+                else if (cond < 0xE)
                 {
                     if (IrregularCycles || (CurInstr.BranchFlags & branch_FollowCondTaken))
                     {
@@ -1049,7 +1605,24 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
         }
     }
 
-    RegCache.Flush();
+    if (LoopMode && !(JumpR15Deferred && LastJumpKnown && !R15Stored && LastJumpR15 == BlockEntryR15
+        && LastJumpThumb == Thumb))
+        LoopMode = false;   // (not the loop LoopBlock expected after all: an ordinary end, all stored below)
+    if (FoldActive)
+    {
+        // not taken (the taken way's exit is in the branch, Comp_FoldTakenExit)
+        if (LoopMode)
+            RegCache.PrepareExit();
+        else
+            RegCache.Flush();
+        if (ConstantCycles)
+            ADD(RCycles, RCycles, ConstantCycles);
+        Comp_Exit(true, R15, Thumb, LastNotTakenR15Deferred);
+    }
+    else
+    {
+    if (!LoopMode)
+        RegCache.Flush();
 
     if (ConstantCycles)
         ADD(RCycles, RCycles, ConstantCycles);
@@ -1060,11 +1633,32 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
         if (!last.Info.Branches())
             Comp_Exit(true, R15, Thumb);
         else if (LastJumpKnown && !cond)
-            Comp_Exit(true, LastJumpR15, LastJumpThumb);
+            Comp_Exit(true, LastJumpR15, LastJumpThumb, JumpR15Deferred);
+        else if (LastJumpKnown && OptCondExit
+            && !(last.BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken)))
+        {
+            // a conditional branch with a constant target: both ways are known. The condition is checked again
+            // (nothing since it changed the guest's flags; the host's still hold them when they did), and each
+            // way gets its own exit. R15 in memory is already right both ways (the taken way's Comp_JumpTo stored
+            // the target, the other the instruction's R15 before it).
+            const u32 c = Thumb ? (last.Instr >> 8) & 0xF : last.Cond();
+            FixupBranch notTaken = CheckCondition(c);
+            Comp_Exit(true, LastJumpR15, LastJumpThumb, JumpR15Deferred);
+            SetJumpTarget(notTaken);
+            if (LoopMode)
+                RegCache.PrepareExit();
+            Comp_Exit(true, R15, Thumb, LastNotTakenR15Deferred);
+        }
         else
+        {
+            if (cond)
+                LastJumpViaFunc = false;   // (W4 is the jump's only on the way it was taken)
             Comp_Exit(false, 0, Thumb);
+        }
+    }
     }
 
+    PendingFlags = false;   // (every way out has put them in RCPSR)
     FlushIcache();
 
     if (PerfMap)

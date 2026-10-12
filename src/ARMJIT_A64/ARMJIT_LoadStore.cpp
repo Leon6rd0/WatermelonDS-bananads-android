@@ -48,8 +48,14 @@ u8* Compiler::RewriteMemAccess(u8* pc)
 
         SetCodePtrUnsafe(pcOffset + patch.PatchOffset);
 
+        int used = 1;
+        if (patch.AddrReg != W0)
+        {
+            MOV(W0, patch.AddrReg);   // (the access used the base register as its address: the call wants W0)
+            used++;
+        }
         BL(patch.PatchFunc);
-        for (int i = 0; i < patch.PatchSize / 4 - 1; i++)
+        for (int i = 0; i < (int)patch.PatchSize / 4 - used; i++)
             HINT(HINT_NOP);
         FlushIcacheSection((u8*)pc + patch.PatchOffset, (u8*)GetRXPtr());
 
@@ -156,6 +162,20 @@ void Compiler::Comp_MemAccess(int rd, int rn, Op2 offset, int size, int flags)
     if (addrIsStatic)
         staticAddress = RegCache.LiteralValues[rn] + offset.Imm * ((flags & memop_SubtractOffset) ? -1 : 1);
 
+    u32 expectedTarget = Num == 0
+        ? NDS.JIT.Memory.ClassifyAddress9(addrIsStatic ? staticAddress : CurInstr.DataRegion)
+        : NDS.JIT.Memory.ClassifyAddress7(addrIsStatic ? staticAddress : CurInstr.DataRegion);
+    const bool fastPath = NDS.JIT.FastMemoryEnabled()
+        && ((!Thumb && CurInstr.Cond() != 0xE) || NDS.JIT.Memory.IsFastmemCompatible(expectedTarget));
+
+    // [rn] (no offset, no write-back) as a 16 or 32-bit fast access: the address is rn itself, no copy into W0
+    // (a patched access moves it there before its call). Not for a load into rn: the rotate reads the address
+    // after the load.
+    ARM64Reg addrReg = W0;
+    if (OptMemAddr && fastPath && size > 8 && offset.IsImm && !offset.Imm
+        && !(flags & (memop_Post|memop_Writeback)) && ((flags & memop_Store) || rd != rn))
+        addrReg = rnMapped;
+
     if (!offset.IsImm)
         Comp_RegShiftImm(offset.Reg.ShiftType, offset.Reg.ShiftAmount, false, offset, W2);
     // offset might has become an immediate
@@ -168,7 +188,7 @@ void Compiler::Comp_MemAccess(int rd, int rn, Op2 offset, int size, int flags)
             else
                 ADD(finalAddr, rnMapped, offset.Imm);
         }
-        else if (finalAddr != rnMapped)
+        else if (finalAddr != rnMapped && addrReg == W0)
             MOV(finalAddr, rnMapped);
     }
     else
@@ -188,11 +208,7 @@ void Compiler::Comp_MemAccess(int rd, int rn, Op2 offset, int size, int flags)
     if (!(flags & memop_Post) && (flags & memop_Writeback))
         MOV(rnMapped, W0);
 
-    u32 expectedTarget = Num == 0
-        ? NDS.JIT.Memory.ClassifyAddress9(addrIsStatic ? staticAddress : CurInstr.DataRegion)
-        : NDS.JIT.Memory.ClassifyAddress7(addrIsStatic ? staticAddress : CurInstr.DataRegion);
-
-    if (NDS.JIT.FastMemoryEnabled() && ((!Thumb && CurInstr.Cond() != 0xE) || NDS.JIT.Memory.IsFastmemCompatible(expectedTarget)))
+    if (fastPath)
     {
         ptrdiff_t memopStart = GetCodeOffset();
         LoadStorePatch patch;
@@ -202,9 +218,11 @@ void Compiler::Comp_MemAccess(int rd, int rn, Op2 offset, int size, int flags)
             ? PatchedStoreFuncs[NDS.ConsoleType][Num][__builtin_ctz(size) - 3][rdMapped]
             : PatchedLoadFuncs[NDS.ConsoleType][Num][__builtin_ctz(size) - 3][!!(flags & memop_SignExtend)][rdMapped];
 
+        patch.AddrReg = addrReg;
+
         // take a chance at fastmem
         if (size > 8)
-            ANDI2R(W1, W0, addressMask);
+            ANDI2R(W1, addrReg, addressMask);
         
         ptrdiff_t loadStorePosition = GetCodeOffset();
         if (flags & memop_Store)
@@ -216,7 +234,7 @@ void Compiler::Comp_MemAccess(int rd, int rn, Op2 offset, int size, int flags)
             LDRGeneric(size, flags & memop_SignExtend, rdMapped, size > 8 ? X1 : X0, RMemBase);
             if (size == 32 && !addrIsStatic)
             {
-                UBFIZ(W0, W0, 3, 2);
+                UBFIZ(W0, addrReg, 3, 2);
                 RORV(rdMapped, rdMapped, W0);
             }
         }
@@ -224,7 +242,8 @@ void Compiler::Comp_MemAccess(int rd, int rn, Op2 offset, int size, int flags)
         patch.PatchOffset = memopStart - loadStorePosition;
         patch.PatchSize = GetCodeOffset() - memopStart;
         LoadStorePatches[loadStorePosition] = patch;
-        FlagsEpoch++;   // (it may become a call)
+        if (!OptKeepFlags)
+            FlagsEpoch++;   // (it may become a call; with OptKeepFlags that keeps NZCV)
     }
     else
     {
@@ -232,7 +251,7 @@ void Compiler::Comp_MemAccess(int rd, int rn, Op2 offset, int size, int flags)
         if (addrIsStatic)
             func = NDS.JIT.Memory.GetFuncForAddr(CurCPU, staticAddress, flags & memop_Store, size);
 
-        PushRegs(false, false);
+        PushRegs(false, false, !LoopMode);   // (LoopMode: no register unloaded, they stay loaded round the loop)
 
         if (func)
         {
