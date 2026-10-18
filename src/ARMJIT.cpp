@@ -981,21 +981,23 @@ void ARMJIT::InvalidateByAddr(u32 localAddr) noexcept
         JitBlock* block = range->Blocks[i];
 
         bool invalidated = false;
-        u32 mask = 0;
+        u32 blockMask = 0;  // (was a second `mask`, which hid the written 16 bytes': every block of the 512 went)
+        // MELONDS_JIT_INVAL16=0: the old behaviour, every block of the 512 bytes (for A/B runs)
+        static const bool inval16 = [] { const char* e = getenv("MELONDS_JIT_INVAL16"); return !(e && e[0] == '0'); }();
         for (int j = 0; j < block->NumAddresses; j++)
         {
             if (block->AddressRanges()[j] == (localAddr & ~0x1FF))
             {
-                mask = block->AddressMasks()[j];
-                invalidated = block->AddressMasks()[j] & mask;
-                assert(mask);
+                blockMask = block->AddressMasks()[j];
+                invalidated = !inval16 || (blockMask & mask);
+                assert(blockMask);
                 break;
             }
         }
-        assert(mask);
+        assert(blockMask);
         if (!invalidated)
         {
-            range->Code |= mask;
+            range->Code |= blockMask;
             i++;
             continue;
         }
