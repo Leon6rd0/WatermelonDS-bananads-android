@@ -2,6 +2,7 @@
 // Licensed under GPLv2+
 // Refer to the license.txt file included.
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -32,8 +33,20 @@ const int kWRegSizeInBits = 32;
 const int kXRegSizeInBits = 64;
 
 // The below few functions are taken from V8.
+// BananaDS patch 0088: MELONDS_JIT_SOFTCLZ=1 keeps the bit-by-bit loop below (up to 64 rounds, ~1,100 instructions
+// an IsImmLogical call in Mario Kart DS's race start); otherwise CLZ, which counts the same: the leading zeros of
+// the width's low bits, width for zero. Only the compiler's own speed changes: the code it emits is the same
+
 int CountLeadingZeros(uint64_t value, int width)
 {
+  // (read at the first call: the JIT's stubs, as the first compiler is created; one setting per process)
+  static const bool SoftCLZ = getenv("MELONDS_JIT_SOFTCLZ") && atoi(getenv("MELONDS_JIT_SOFTCLZ"));
+  if (!SoftCLZ)
+  {
+    // (every caller passes 64; another width takes the loop)
+    if (width == 64)
+      return value ? __builtin_clzll(value) : 64;
+  }
   // TODO(jbramley): Optimize this for ARM64 hosts.
   int count = 0;
   uint64_t bit_test = 1ULL << (width - 1);
