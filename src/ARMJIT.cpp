@@ -22,6 +22,10 @@
 #include <assert.h>
 #include <unordered_map>
 
+#ifdef __ANDROID__
+#include <android/trace.h>
+#endif
+
 #define XXH_STATIC_LINKING_ONLY
 #include "xxhash/xxhash.h"
 
@@ -928,9 +932,18 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
 
         FloodFillSetFlags(instrs, i - 1, 0xF);
 
+#ifdef __ANDROID__
+        const bool traceCompilation = ATrace_isEnabled();
+        if (traceCompilation)
+            ATrace_beginSection(cpu->Num == 0 ? "WatermelonDS/JIT/Compile/ARM9" : "WatermelonDS/JIT/Compile/ARM7");
+#endif
         JitEnableWrite();
         block->EntryPoint = JITCompiler.CompileBlock(cpu, thumb, instrs, i, hasMemoryInstr);
         JitEnableExecute();
+#ifdef __ANDROID__
+        if (traceCompilation)
+            ATrace_endSection();
+#endif
 
         JIT_DEBUGPRINT("block start %p\n", block->EntryPoint);
     }
