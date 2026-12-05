@@ -17,6 +17,13 @@ data class LibrashaderAbiTarget(
     val clangPrefix: String,
 )
 
+val supportedAbis = setOf("armeabi-v7a", "arm64-v8a", "x86_64")
+val buildAbis = providers.gradleProperty("watermelonAbis").orNull
+    ?.split(",")?.map(String::trim)?.toSet() ?: supportedAbis
+require(buildAbis.isNotEmpty() && supportedAbis.containsAll(buildAbis)) {
+    "watermelonAbis must contain one or more of ${supportedAbis.joinToString()}"
+}
+
 android {
     testBuildType = "release"
 
@@ -48,15 +55,15 @@ android {
     compileSdk = AppConfig.compileSdkVersion
     ndkVersion = AppConfig.ndkVersion
     defaultConfig {
-        applicationId = "me.magnum.melondualds"
+        applicationId = "me.magnum.melondualds.banana"
         minSdk = AppConfig.minSdkVersion
         targetSdk = AppConfig.targetSdkVersion
         versionCode = AppConfig.versionCode
         versionName = AppConfig.versionName
-        manifestPlaceholders["appName"] = "@string/app_name"
+        manifestPlaceholders["appName"] = "WatermelonDS Banana"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
-            abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86_64"))
+            abiFilters.addAll(buildAbis)
         }
         externalNativeBuild {
             cmake {
@@ -264,7 +271,7 @@ val librashaderAbiTargets = listOf(
         ndkLibTriple = "x86_64-linux-android",
         clangPrefix = "x86_64-linux-android",
     ),
-)
+).filter { it.abi in buildAbis }
 
 fun librashaderToolSearchDirs(): List<File> {
     val pathDirs = System.getenv("PATH")

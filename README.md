@@ -61,7 +61,7 @@ devices. Performance on older devices, specially 32 bit devices, is very poor du
 It's possible to launch WatermelonDS from third party frontends. For that, you will need to have the ROMs you want to
 launch already scanned by WatermelonDS. Then, you can configure your third-party frontend with the following
 configuration:
-*  Package name: `me.magnum.melondualds` (nightly builds use `me.magnum.melondualds.nightly`)
+*  Package name: `me.magnum.melondualds.banana` (nightly builds use `me.magnum.melondualds.banana.nightly`)
 *  Activity name: `me.magnum.melonds.ui.emulator.EmulatorActivity`
 *  Parameters (choose one):
     * Intent data (preferred) - a URI of the NDS ROM (ZIP and 7z files are supported). Ensure [read permission is granted](https://developer.android.com/reference/android/content/Intent#FLAG_GRANT_READ_URI_PERMISSION)
@@ -73,7 +73,7 @@ configuration:
 When launching ROMs from third-party frontends, if WatermelonDS hasn't scanned that particular ROM previously, it won't
 be able to create the save file next to the ROM file if the option "Save next to ROM file" is enabled in the settings or
 the save file directory is not set. Instead, WatermelonDS will create a save file in
-`Android/data/me.magnum.melondualds/files/saves`
+`Android/data/me.magnum.melondualds.banana/files/saves`
 
 # Releases
 
@@ -99,6 +99,19 @@ To build the project you will need the Android SDK, NDK, CMake, a JDK 21 toolcha
 
 There are two flavor dimensions, so build tasks combine both: `gitHub` or `playStore` (the former enables adrenotools)
 and `prod` or `nightly`. For example, `:app:assembleGitHubNightlyDebug` or `:app:assembleGitHubProdRelease`.
+
+## BananaDS integration
+
+This branch uses the WatermelonDS 0.8.0 Android frontend and records the optimized core in
+`melonDS-android-lib`. The core commits trace back to BananaDS 0.6.0
+(`JorreFog/SuperDrastic@e54aaa8e2693352ad9f33a0d3d75ea4b887f1957`), patches
+`0001`, `0002`, `0007`, `0008`, `0016`, `0065` and `0088`.
+
+The GitHub production flavor uses the package `me.magnum.melondualds.banana`,
+so both variants can be installed on the same device. To build only the ABI used by
+Retroid Pocket Duo, pass `-PwatermelonAbis=arm64-v8a` to the Gradle task. This also
+limits the librashader build to arm64. For performance measurements use a signed
+release build.
 
 If you want to create a release build, you will need to modify your `local.properties` file to include the following fields:  
 *  `MELONDS_KEYSTORE=<path_to_your_keystore>`
