@@ -842,7 +842,15 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
                 }
             }
 
-            if (!hasBranched && cond < 0xE && i + 1 < MaxBlockSize)
+            bool followFallthrough = !hasBranched && cond < 0xE && i + 1 < MaxBlockSize;
+#if defined(ARCHITECTURE_ARM64)
+            // End the block at an ARM9 conditional load-multiple into PC.
+            // Following its untaken path can change the geometry commands in
+            // Chinatown Wars. Both paths still execute as compiled code.
+            if (!thumb && cpu->Num == 0 && instrs[i].Info.Kind == ARMInstrInfo::ak_LDM)
+                followFallthrough = false;
+#endif
+            if (followFallthrough)
             {
                 JIT_DEBUGPRINT("block lengthened by untaken branch\n");
                 instrs[i].Info.EndBlock = false;
