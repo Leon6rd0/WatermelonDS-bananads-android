@@ -2489,6 +2489,31 @@ bool YSort(Polygon* a, Polygon* b)
     return a->SortKey < b->SortKey;
 }
 
+static void StableYSort(Polygon** polygons, Polygon** scratch, u32 count) noexcept
+{
+    const auto sortDigit = [count](Polygon** input, Polygon** output, u32 shift, u32 buckets)
+    {
+        std::array<u32, 512> offsets {};
+        const u32 mask = buckets - 1;
+        for (u32 i = 0; i < count; i++)
+            ++offsets[(input[i]->SortKey >> shift) & mask];
+
+        u32 offset = 0;
+        for (u32 digit = 0; digit < buckets; digit++)
+        {
+            const u32 size = offsets[digit];
+            offsets[digit] = offset;
+            offset += size;
+        }
+        for (u32 i = 0; i < count; i++)
+            output[offsets[(input[i]->SortKey >> shift) & mask]++] = input[i];
+    };
+
+    // Sort by top Y, then by bottom Y and translucency, retaining ties in input order.
+    sortDigit(polygons, scratch, 0, 256);
+    sortDigit(scratch, polygons, 8, 512);
+}
+
 void GPU3D::VBlank() noexcept
 {
     CurrentRenderer->FinishFramePreparation();
@@ -2503,9 +2528,11 @@ void GPU3D::VBlank() noexcept
                     // separate translucent polygons from opaque ones
 
                     u32 io = 0, it = NumOpaquePolygons;
+                    u32 sortKeys = 0;
                     for (u32 i = 0; i < NumPolygons; i++)
                     {
                         Polygon* poly = &CurPolygonRAM[i];
+                        sortKeys |= poly->SortKey;
                         if (poly->Translucent)
                             RenderPolygonRAM[it++] = poly;
                         else
@@ -2514,9 +2541,11 @@ void GPU3D::VBlank() noexcept
 
                     // apply Y-sorting
 
-                    std::stable_sort(RenderPolygonRAM.begin(),
-                        RenderPolygonRAM.begin() + ((FlushAttributes & 0x1) ? NumOpaquePolygons : NumPolygons),
-                        YSort);
+                    const u32 sortCount = (FlushAttributes & 0x1) ? NumOpaquePolygons : NumPolygons;
+                    if (sortCount >= 64 && sortKeys < (1u << 17))
+                        StableYSort(RenderPolygonRAM.data(), PolygonSortScratch.data(), sortCount);
+                    else
+                        std::stable_sort(RenderPolygonRAM.begin(), RenderPolygonRAM.begin() + sortCount, YSort);
                 }
 
                 RenderNumPolygons = NumPolygons;
