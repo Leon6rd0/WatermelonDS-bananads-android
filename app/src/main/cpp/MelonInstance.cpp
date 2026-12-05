@@ -3817,7 +3817,24 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
     });
     processExactLiveGuideBeforeRunFrame();
     nds->TraceWMFrameBoundary(MelonDSAndroid::internalFilesDir);
+    const bool traceEmulatedFrame = ATrace_isEnabled();
+    if (traceEmulatedFrame)
+    {
+        const char* backend = "Software";
+        switch (currentRenderer)
+        {
+        case Renderer::Software: break;
+        case Renderer::OpenGl: backend = "OpenGL"; break;
+        case Renderer::Vulkan: backend = "Vulkan"; break;
+        }
+        char sectionName[64];
+        std::snprintf(sectionName, sizeof(sectionName), "WatermelonDS/RunFrame/%s/%s",
+            backend, nds->IsJITEnabled() ? "JIT" : "Interpreter");
+        ATrace_beginSection(sectionName);
+    }
     u32 nLines = nds->RunFrame(wmFrameDeadline);
+    if (traceEmulatedFrame)
+        ATrace_endSection();
     if (lowLatencyEnabled && currentRenderer == Renderer::Vulkan)
     {
         if (auto* renderer2D = dynamic_cast<GPU2D::SoftRenderer*>(&nds->GPU.GetRenderer2D()))
