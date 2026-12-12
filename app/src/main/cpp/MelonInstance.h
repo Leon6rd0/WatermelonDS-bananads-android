@@ -462,6 +462,8 @@ private:
     std::vector<u32> vulkanReadbackFrame;
     Frame* lastCompletedVulkanFrame;
     int lastCompletedVulkanScale;
+    u64 fastForwardOutputDeadlineNs = 0;
+    u64 fastForwardOutputGeneration = 0;
 
     u64 vulkanP6bPublishedSignature = 0;
     u64 vulkanP6bPublishedGeneration = 0;

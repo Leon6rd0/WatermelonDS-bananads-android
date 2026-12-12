@@ -58,6 +58,7 @@ const int kScreenshotScreenHeight = 192;
 const int kCompositedScreenGapPx = 2;
 const int kVulkanFastForwardHighResolutionScaleCap = 4;
 const int kVulkanFastForwardPreviousFrameFallbackFrames = 2;
+constexpr u64 kFastForwardOutputIntervalNs = 1'000'000'000u / 60u;
 const int kVulkanCompileStageInitRenderer = 1;
 const int kVulkanCompileStageBuildPipelines = 2;
 const int kVulkanCompileStageInitOutput = 3;
@@ -2675,7 +2676,7 @@ MelonInstance::VulkanFrameTailResult MelonInstance::processFrameTail(
             handleVulkanRuntimeFailure("missing VulkanOutput");
         }
     }
-    else if (!isRendererAccelerated)
+    else if (renderFrame != nullptr && !isRendererAccelerated)
     {
         if (nds->GPU.Framebuffer[frontbuf][0] && nds->GPU.Framebuffer[frontbuf][1])
         {
@@ -2686,7 +2687,7 @@ MelonInstance::VulkanFrameTailResult MelonInstance::processFrameTail(
             hasValidFrame = true;
         }
     }
-    else
+    else if (renderFrame != nullptr)
     {
         // Do nothing. Emulator already renders into the texture, which was set-up above
         hasValidFrame = true;
@@ -3315,6 +3316,7 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
     {
         updateRenderer();
         isRenderConfigurationDirty = false;
+        fastForwardOutputDeadlineNs = 0;
     }
     const bool fastForwardActive = isFastForwardActive();
     const bool prioritizeCurrentPresentation = lowLatencyEnabled
@@ -3451,6 +3453,31 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
     recordSetupPhase(vulkanSetupScaleCpuWindow);
 
     const FrameBackend frameBackend = (currentRenderer == Renderer::Vulkan) ? FrameBackend::VulkanImage : FrameBackend::OpenGlTexture;
+    bool skipFastForwardOutput = false;
+    if (!fastForwardActive || (currentRenderer != Renderer::Vulkan && currentRenderer != Renderer::Software))
+        fastForwardOutputDeadlineNs = 0;
+    else
+    {
+        if (fastForwardOutputGeneration != framePublicationGeneration)
+        {
+            fastForwardOutputGeneration = framePublicationGeneration;
+            fastForwardOutputDeadlineNs = 0;
+        }
+        const u64 now = PerfNowNs();
+        // This only skips host output. The DS still rasterizes and captures into VRAM in RunFrame.
+        const bool needsOutput = screenshotRenderer->isScreenshotPending()
+            || rewindManager.ShouldCaptureState(frame + 1)
+            || (currentRenderer == Renderer::Vulkan && vulkanStructuredCaptureGateFrames > 0);
+        skipFastForwardOutput = !needsOutput && now < fastForwardOutputDeadlineNs;
+        if (!skipFastForwardOutput)
+        {
+            // Keep the deadline aligned to the host frame cadence across jitter.
+            if (now < fastForwardOutputDeadlineNs || now - fastForwardOutputDeadlineNs >= kFastForwardOutputIntervalNs)
+                fastForwardOutputDeadlineNs = now + kFastForwardOutputIntervalNs;
+            else
+                fastForwardOutputDeadlineNs += kFastForwardOutputIntervalNs;
+        }
+    }
     FrameQueuePolicy frameQueuePolicy = makeFrameQueuePolicy(
         currentRenderer,
         vulkanRenderScale,
@@ -3513,7 +3540,7 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
             return waitForVulkanPresentationConsumptionConcurrent(
                 candidateFrame);
         };
-    for (int attempt = 0; attempt < maxRenderFrameAcquireAttempts; attempt++)
+    for (int attempt = 0; !skipFastForwardOutput && attempt < maxRenderFrameAcquireAttempts; attempt++)
     {
         q4Attempts++;
         Frame* candidateFrame = frameQueue.getRenderFrame(
@@ -3572,7 +3599,7 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
     if (vulkanFrameReuseWaitFailed)
         return 0;
 
-    if (renderFrame == nullptr && currentRenderer == Renderer::Vulkan && vulkanOutput != nullptr)
+    if (!skipFastForwardOutput && renderFrame == nullptr && currentRenderer == Renderer::Vulkan && vulkanOutput != nullptr)
     {
         for (int attempt = 0; attempt < maxRenderFrameAcquireAttempts; attempt++)
         {
@@ -3616,7 +3643,7 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
     }
     recordSetupPhase(vulkanSetupAcquireCpuWindow);
 
-    if (renderFrame == nullptr && frameBackend == FrameBackend::OpenGlTexture)
+    if (!skipFastForwardOutput && renderFrame == nullptr && frameBackend == FrameBackend::OpenGlTexture)
         return 0;
 
     prepareRenderFrame(renderFrame);
@@ -3820,6 +3847,8 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
     const bool traceEmulatedFrame = ATrace_isEnabled();
     if (traceEmulatedFrame)
     {
+        if (skipFastForwardOutput)
+            ATrace_beginSection("WatermelonDS/FastForward/SkipOutput");
         const char* backend = "Software";
         switch (currentRenderer)
         {
@@ -3834,7 +3863,11 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
     }
     u32 nLines = nds->RunFrame(wmFrameDeadline);
     if (traceEmulatedFrame)
+    {
         ATrace_endSection();
+        if (skipFastForwardOutput)
+            ATrace_endSection();
+    }
     if (lowLatencyEnabled && currentRenderer == Renderer::Vulkan)
     {
         if (auto* renderer2D = dynamic_cast<GPU2D::SoftRenderer*>(&nds->GPU.GetRenderer2D()))
@@ -4014,7 +4047,7 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
             static_cast<unsigned long long>(vulkanFrameskipVetosPingPong.load(std::memory_order_relaxed)));
     }
     frame = frame + 1;
-    if (screenshotRenderer->isScreenshotPending()) [[unlikely]]
+    if (!skipFastForwardOutput && screenshotRenderer->isScreenshotPending()) [[unlikely]]
     {
         if (currentRenderer == Renderer::Vulkan)
         {
