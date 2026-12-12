@@ -88,7 +88,7 @@ To build the project you will need the Android SDK, NDK, CMake, a JDK 21 toolcha
 ## Build steps:
 1.  Clone the project, including submodules with:
     
-    `git clone --recurse-submodules https://github.com/SapphireRhodonite/melonDS-android.git`
+    `git clone --branch bananads-android --recurse-submodules https://github.com/Leon6rd0/WatermelonDS-bananads-android.git`
 2.  Install the Android SDK, NDK (`28.0.13004108`) and CMake
 3.  Install Rust with [rustup](https://rustup.rs/). If Android Studio does not inherit your shell `PATH`, set the
     `CARGO` and `RUSTUP` environment variables to the executable paths
@@ -103,7 +103,7 @@ and `prod` or `nightly`. For example, `:app:assembleGitHubNightlyDebug` or `:app
 ## BananaDS integration
 
 This branch uses the WatermelonDS 0.8.0 Android frontend and records the optimized core in
-`melonDS-android-lib`. The core commits trace back to BananaDS 0.6.0
+`melonDS-android-lib`, pinned to a commit on this fork's `bananads-core` branch. The core commits trace back to BananaDS 0.6.0
 (`JorreFog/SuperDrastic@e54aaa8e2693352ad9f33a0d3d75ea4b887f1957`), patches
 `0001`, `0002`, `0007`, `0008`, `0016`, `0065` and `0088`.
 
