@@ -474,10 +474,9 @@ private:
         u32 imageIndex,
         VkSemaphore sourceReadySemaphore,
         u64 sourceReadyValue,
-        u64& presentCpuNs,
-        u64& presentTimelineValueOut,
-        bool& queueSubmitSucceededOut,
-        bool& presentAcceptedOut);
+        u64& presentTimelineValueOut);
+    bool presentSubmittedSurface(
+        SurfaceState& surfaceState, u32 imageIndex, u64& presentCpuNs, bool& presentAcceptedOut);
     bool ensureRetroArchResources(
         SurfaceState& surfaceState,
         u32 sourceScreenWidth,

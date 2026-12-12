@@ -1,3 +1,4 @@
+#include "FrameTraceScope.h"
 #include "MultiplayerSession.h"
 #include "EmulationThreadCpuPolicy.h"
 #include "ThreadLifecycleScope.h"
@@ -3248,6 +3249,7 @@ void* emulate(void*)
 
     for (;;)
     {
+        const MelonDSAndroid::FrameTraceScope frameTrace("WatermelonDS/Frame");
         bool pauseAfterCurrentFrame = false;
         bool boundedFrameRun = false;
         bool serviceRetroAchievementsWhilePaused = false;
@@ -3326,6 +3328,7 @@ void* emulate(void*)
         u32 nLines = 0;
         u64 wmWaitUS = 0;
         {
+            const MelonDSAndroid::FrameTraceScope trace("WatermelonDS/ProduceFrame");
             std::lock_guard<std::mutex> coreLock(emulationCoreAccessMutex);
             frameskipSolicitadoEsteFrame = frameskipSolicitado;
             u64 wmFrameDeadline = 0;
@@ -3370,6 +3373,7 @@ void* emulate(void*)
         auto frameDuration = std::chrono::steady_clock::now() - frameStart;
         const uint64_t timingCpuEnd = recordFrameTiming ? FrameTimingRecorder::threadCpuNs() : 0;
         {
+            const MelonDSAndroid::FrameTraceScope trace("WatermelonDS/ReportWork");
             std::lock_guard<std::mutex> lock(performanceHintSessionLock);
             if (performanceHintSession != nullptr)
                 performanceHintSession->reportActualWorkDuration(std::chrono::nanoseconds(frameDuration).count());
@@ -3445,7 +3449,10 @@ void* emulate(void*)
                     deferred = MelonDSAndroid::deferMultiplayerFrameWait(sleepTime.tv_nsec / 1000);
                 }
                 if (!deferred)
+                {
+                    const MelonDSAndroid::FrameTraceScope trace("WatermelonDS/LimitSleep");
                     clock_nanosleep(CLOCK_MONOTONIC, 0, &sleepTime, nullptr);
+                }
                 double timeAfterSleep = getCurrentMillis();
                 frameLimitError -= timeAfterSleep - currentTick;
                 currentTick = timeAfterSleep;

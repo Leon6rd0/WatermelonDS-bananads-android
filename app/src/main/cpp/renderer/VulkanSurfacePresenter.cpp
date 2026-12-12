@@ -1,4 +1,5 @@
 #include "VulkanSurfacePresenter.h"
+#include "FrameTraceScope.h"
 
 #include <android/trace.h>
 #include <algorithm>
@@ -1508,6 +1509,152 @@ VulkanPresentationResult VulkanSurfacePresenter::presentFrame(
     bool obligationIdentityValid = true;
     std::vector<PresentSurfaceObligation> surfaceObligations;
     surfaceObligations.reserve(surfaces.size());
+    struct SubmittedSurface
+    {
+        SurfaceState& surface;
+        u32 imageIndex;
+        bool bottomComp2OneShotStore;
+        bool bottomComp2OneShotConsume;
+        bool bottomClass4OneShotOverlaySource;
+        bool bottomClass4OneShotOverlayBridge;
+        bool bottomClass4OneShotCarryWriter;
+        bool bottomClass4OneShotCarryConsumer;
+    };
+
+    const bool deferSurfacePresent = !fastForwardActive
+        && std::count_if(surfaces.begin(), surfaces.end(), [](const auto& entry) {
+            return entry.second.configured;
+        }) > 1;
+    std::vector<SubmittedSurface> submittedSurfaces;
+    if (deferSurfacePresent)
+        submittedSurfaces.reserve(surfaces.size());
+
+    const auto completePresent = [&](const SubmittedSurface& submitted,
+                                     bool presentSucceeded, bool presentAccepted) {
+        auto& surfaceState = submitted.surface;
+        if (submitted.bottomComp2OneShotStore
+                || submitted.bottomComp2OneShotConsume
+                || submitted.bottomClass4OneShotOverlaySource
+                || submitted.bottomClass4OneShotCarryWriter
+                || submitted.bottomClass4OneShotCarryConsumer)
+        {
+            surfaceState.bottomComp2OneShotCarry.layout =
+                VK_IMAGE_LAYOUT_GENERAL;
+        }
+        if (!presentAccepted)
+        {
+            surfaceState.bottomComp2OneShotCarryValid = false;
+            surfaceState.bottomComp2OneShotCarryClass4Valid = false;
+            surfaceState.bottomComp2OneShotCarryClass4Phase =
+                kBottomOneShotClass4PhaseNone;
+            surfaceState.bottomComp2OneShotCarryGeneration = 0;
+        }
+        if (presentAccepted)
+        {
+            surfaceState.presentedGeneration++;
+            if (submitted.bottomComp2OneShotStore)
+            {
+                surfaceState.bottomComp2OneShotCarryValid = true;
+                surfaceState.bottomComp2OneShotCarryClass4Valid = false;
+                surfaceState.bottomComp2OneShotCarryClass4Phase =
+                    kBottomOneShotClass4PhaseNone;
+                surfaceState.bottomComp2OneShotCarryGeneration = 0;
+            }
+            else if (submitted.bottomClass4OneShotOverlaySource)
+            {
+                surfaceState.bottomComp2OneShotCarryValid = true;
+                surfaceState.bottomComp2OneShotCarryClass4Valid = true;
+                surfaceState.bottomComp2OneShotCarryClass4Phase =
+                    kBottomOneShotClass4PhaseSparseOverlay;
+                surfaceState.bottomComp2OneShotCarryGeneration =
+                    surfaceState.presentedGeneration;
+            }
+            else if (submitted.bottomClass4OneShotOverlayBridge)
+            {
+                surfaceState.bottomComp2OneShotCarryValid = true;
+                surfaceState.bottomComp2OneShotCarryClass4Valid = true;
+                surfaceState.bottomComp2OneShotCarryClass4Phase =
+                    kBottomOneShotClass4PhaseAfterNoAbove;
+                surfaceState.bottomComp2OneShotCarryGeneration =
+                    surfaceState.presentedGeneration;
+            }
+            else if (submitted.bottomClass4OneShotCarryWriter)
+            {
+                surfaceState.bottomComp2OneShotCarryValid = true;
+                surfaceState.bottomComp2OneShotCarryClass4Valid = true;
+                surfaceState.bottomComp2OneShotCarryClass4Phase =
+                    kBottomOneShotClass4PhaseResolved;
+                surfaceState.bottomComp2OneShotCarryGeneration =
+                    surfaceState.presentedGeneration;
+            }
+            else
+            {
+                surfaceState.bottomComp2OneShotCarryValid = false;
+                surfaceState.bottomComp2OneShotCarryClass4Valid = false;
+                surfaceState.bottomComp2OneShotCarryClass4Phase =
+                    kBottomOneShotClass4PhaseNone;
+                surfaceState.bottomComp2OneShotCarryGeneration = 0;
+            }
+            if (surfaceState.pendingTopComposedCarryWritten)
+            {
+                surfaceState.topComposedCarryWriterGeneration =
+                    surfaceState.presentedGeneration;
+                surfaceState.topComposedCarryWriterPhase =
+                    surfaceState.pendingTopComposedCarryWriterPhase;
+            }
+            else
+            {
+                surfaceState.topComposedCarryWriterGeneration = 0;
+                surfaceState.topComposedCarryWriterPhase =
+                    kComposedCarryWriterPhaseNone;
+            }
+            if (surfaceState.pendingBottomComposedCarryWritten)
+            {
+                surfaceState.bottomComposedCarryWriterGeneration =
+                    surfaceState.presentedGeneration;
+                surfaceState.bottomComposedCarryWriterPhase =
+                    surfaceState.pendingBottomComposedCarryWriterPhase;
+            }
+            else
+            {
+                surfaceState.bottomComposedCarryWriterGeneration = 0;
+                surfaceState.bottomComposedCarryWriterPhase =
+                    kComposedCarryWriterPhaseNone;
+            }
+        }
+        else if (surfaceState.pendingTopComposedCarryWritten)
+        {
+            surfaceState.topComposedCarryWriterGeneration = 0;
+            surfaceState.topComposedCarryWriterPhase =
+                kComposedCarryWriterPhaseNone;
+        }
+        if (!presentAccepted && surfaceState.pendingBottomComposedCarryWritten)
+        {
+            surfaceState.bottomComposedCarryWriterGeneration = 0;
+            surfaceState.bottomComposedCarryWriterPhase =
+                kComposedCarryWriterPhaseNone;
+        }
+        if (!presentSucceeded)
+        {
+            submitFailures++;
+            recordDeferredResult(
+                VulkanPresentationResult::RecoverableSurfaceError);
+            recoverSwapchain(surfaceState, "presentSubmittedSurface");
+            return;
+        }
+
+        presentedAnySurface = true;
+        lastPresentedDirect = directPresentRequested;
+        lastPresentMode = surfaceState.presentMode;
+        lastSwapchainImageCount = static_cast<u32>(surfaceState.swapchainImages.size());
+        if (directPresentRequested)
+            directPresentedFrames++;
+        else
+        {
+            fallbackPresentedFrames++;
+        }
+    };
+
     for (auto& [surfaceId, surfaceState] : surfaces)
     {
         (void)surfaceId;
@@ -1635,7 +1782,7 @@ VulkanPresentationResult VulkanSurfacePresenter::presentFrame(
             if (!fullComposeOk)
             {
                 if (terminalCausalWait)
-                    return terminalCausalWaitResult;
+                    break;
                 recordDeferredResult(VulkanPresentationResult::GpuNotReady);
                 continue;
             }
@@ -1904,163 +2051,68 @@ VulkanPresentationResult VulkanSurfacePresenter::presentFrame(
         u64 surfacePresentCpuNs = 0;
         u64 surfacePresentTimelineValue = 0;
         bool queueSubmitSucceeded = false;
+        bool presentSucceeded = false;
         bool presentAccepted = false;
-        const bool submitSucceeded = submitRunner([&] {
-            return submitSurfaceCommands(
-                surfaceState,
-                imageIndex,
-                sourceReadySemaphore,
-                sourceReadyValue,
-                surfacePresentCpuNs,
-                surfacePresentTimelineValue,
-                queueSubmitSucceeded,
-                presentAccepted);
-        });
-        if (queueSubmitSucceeded)
-        {
-            submittedAnySurface = true;
-            framePresentTimelineValue = std::max(
-                framePresentTimelineValue,
+        submitRunner([&] {
+            queueSubmitSucceeded = submitSurfaceCommands(
+                surfaceState, imageIndex, sourceReadySemaphore, sourceReadyValue,
                 surfacePresentTimelineValue);
-            const PresentSurfaceObligation obligation{
-                surfaceState.id,
-                surfaceState.surfaceEpoch,
-                surfaceState.swapchainGeneration,
-                surfaceState.lastSubmitSerial,
-            };
-            obligationIdentityValid = obligationIdentityValid
-                && obligation.surfaceEpoch != 0
-                && obligation.swapchainGeneration != 0
-                && obligation.submitSerial != 0;
-            surfaceObligations.push_back(obligation);
-        }
-        if (queueSubmitSucceeded
-            && (bottomComp2OneShotStore
-                || bottomComp2OneShotConsume
-                || bottomClass4OneShotOverlaySource
-                || bottomClass4OneShotCarryWriter
-                || bottomClass4OneShotCarryConsumer))
-        {
-            surfaceState.bottomComp2OneShotCarry.layout =
-                VK_IMAGE_LAYOUT_GENERAL;
-        }
-        if (queueSubmitSucceeded && !presentAccepted)
-        {
-            surfaceState.bottomComp2OneShotCarryValid = false;
-            surfaceState.bottomComp2OneShotCarryClass4Valid = false;
-            surfaceState.bottomComp2OneShotCarryClass4Phase =
-                kBottomOneShotClass4PhaseNone;
-            surfaceState.bottomComp2OneShotCarryGeneration = 0;
-        }
-        if (queueSubmitSucceeded && presentAccepted)
-        {
-            surfaceState.presentedGeneration++;
-            if (bottomComp2OneShotStore)
-            {
-                surfaceState.bottomComp2OneShotCarryValid = true;
-                surfaceState.bottomComp2OneShotCarryClass4Valid = false;
-                surfaceState.bottomComp2OneShotCarryClass4Phase =
-                    kBottomOneShotClass4PhaseNone;
-                surfaceState.bottomComp2OneShotCarryGeneration = 0;
-            }
-            else if (bottomClass4OneShotOverlaySource)
-            {
-                surfaceState.bottomComp2OneShotCarryValid = true;
-                surfaceState.bottomComp2OneShotCarryClass4Valid = true;
-                surfaceState.bottomComp2OneShotCarryClass4Phase =
-                    kBottomOneShotClass4PhaseSparseOverlay;
-                surfaceState.bottomComp2OneShotCarryGeneration =
-                    surfaceState.presentedGeneration;
-            }
-            else if (bottomClass4OneShotOverlayBridge)
-            {
-                surfaceState.bottomComp2OneShotCarryValid = true;
-                surfaceState.bottomComp2OneShotCarryClass4Valid = true;
-                surfaceState.bottomComp2OneShotCarryClass4Phase =
-                    kBottomOneShotClass4PhaseAfterNoAbove;
-                surfaceState.bottomComp2OneShotCarryGeneration =
-                    surfaceState.presentedGeneration;
-            }
-            else if (bottomClass4OneShotCarryWriter)
-            {
-                surfaceState.bottomComp2OneShotCarryValid = true;
-                surfaceState.bottomComp2OneShotCarryClass4Valid = true;
-                surfaceState.bottomComp2OneShotCarryClass4Phase =
-                    kBottomOneShotClass4PhaseResolved;
-                surfaceState.bottomComp2OneShotCarryGeneration =
-                    surfaceState.presentedGeneration;
-            }
-            else
-            {
-                surfaceState.bottomComp2OneShotCarryValid = false;
-                surfaceState.bottomComp2OneShotCarryClass4Valid = false;
-                surfaceState.bottomComp2OneShotCarryClass4Phase =
-                    kBottomOneShotClass4PhaseNone;
-                surfaceState.bottomComp2OneShotCarryGeneration = 0;
-            }
-            if (surfaceState.pendingTopComposedCarryWritten)
-            {
-                surfaceState.topComposedCarryWriterGeneration =
-                    surfaceState.presentedGeneration;
-                surfaceState.topComposedCarryWriterPhase =
-                    surfaceState.pendingTopComposedCarryWriterPhase;
-            }
-            else
-            {
-                surfaceState.topComposedCarryWriterGeneration = 0;
-                surfaceState.topComposedCarryWriterPhase =
-                    kComposedCarryWriterPhaseNone;
-            }
-            if (surfaceState.pendingBottomComposedCarryWritten)
-            {
-                surfaceState.bottomComposedCarryWriterGeneration =
-                    surfaceState.presentedGeneration;
-                surfaceState.bottomComposedCarryWriterPhase =
-                    surfaceState.pendingBottomComposedCarryWriterPhase;
-            }
-            else
-            {
-                surfaceState.bottomComposedCarryWriterGeneration = 0;
-                surfaceState.bottomComposedCarryWriterPhase =
-                    kComposedCarryWriterPhaseNone;
-            }
-        }
-        else if (queueSubmitSucceeded
-            && surfaceState.pendingTopComposedCarryWritten)
-        {
-            surfaceState.topComposedCarryWriterGeneration = 0;
-            surfaceState.topComposedCarryWriterPhase =
-                kComposedCarryWriterPhaseNone;
-        }
-        if (queueSubmitSucceeded
-            && !presentAccepted
-            && surfaceState.pendingBottomComposedCarryWritten)
-        {
-            surfaceState.bottomComposedCarryWriterGeneration = 0;
-            surfaceState.bottomComposedCarryWriterPhase =
-                kComposedCarryWriterPhaseNone;
-        }
-        if (!submitSucceeded)
+            if (queueSubmitSucceeded && !deferSurfacePresent)
+                presentSucceeded = presentSubmittedSurface(
+                    surfaceState, imageIndex, surfacePresentCpuNs, presentAccepted);
+            return queueSubmitSucceeded;
+        });
+        submitCpuNs += PerfNowNs() - submitStartNs;
+        presentCpuNs += surfacePresentCpuNs;
+        if (!queueSubmitSucceeded)
         {
             submitFailures++;
-            recordDeferredResult(
-                VulkanPresentationResult::RecoverableSurfaceError);
+            recordDeferredResult(VulkanPresentationResult::RecoverableSurfaceError);
             recoverSwapchain(surfaceState, "submitSurfaceCommands");
             continue;
         }
-        submitCpuNs += PerfNowNs() - submitStartNs;
-        presentCpuNs += surfacePresentCpuNs;
 
-        presentedAnySurface = true;
-        lastPresentedDirect = directPresent;
-        lastPresentMode = surfaceState.presentMode;
-        lastSwapchainImageCount = static_cast<u32>(surfaceState.swapchainImages.size());
-        if (directPresent)
-            directPresentedFrames++;
+        submittedAnySurface = true;
+        framePresentTimelineValue = std::max(
+            framePresentTimelineValue,
+            surfacePresentTimelineValue);
+        const PresentSurfaceObligation obligation{
+            surfaceState.id,
+            surfaceState.surfaceEpoch,
+            surfaceState.swapchainGeneration,
+            surfaceState.lastSubmitSerial,
+        };
+        obligationIdentityValid = obligationIdentityValid
+            && obligation.surfaceEpoch != 0
+            && obligation.swapchainGeneration != 0
+            && obligation.submitSerial != 0;
+        surfaceObligations.push_back(obligation);
+
+        const SubmittedSurface submitted{
+            surfaceState, imageIndex, bottomComp2OneShotStore, bottomComp2OneShotConsume,
+            bottomClass4OneShotOverlaySource, bottomClass4OneShotOverlayBridge,
+            bottomClass4OneShotCarryWriter, bottomClass4OneShotCarryConsumer,
+        };
+        if (deferSurfacePresent)
+            submittedSurfaces.push_back(submitted);
         else
-        {
-            fallbackPresentedFrames++;
-        }
+            completePresent(submitted, presentSucceeded, presentAccepted);
+    }
+
+    // Queue both surfaces' GPU work before the first Android BufferQueue can block.
+    // Drain submitted images even when preparing a later surface was interrupted.
+    for (const auto& submitted : submittedSurfaces)
+    {
+        const u64 presentStartNs = PerfNowNs();
+        u64 surfacePresentCpuNs = 0;
+        bool presentAccepted = false;
+        const bool presentSucceeded = submitRunner([&] {
+            return presentSubmittedSurface(
+                submitted.surface, submitted.imageIndex, surfacePresentCpuNs, presentAccepted);
+        });
+        submitCpuNs += PerfNowNs() - presentStartNs;
+        presentCpuNs += surfacePresentCpuNs;
+        completePresent(submitted, presentSucceeded, presentAccepted);
     }
 
     if (submittedAnySurface)
@@ -5890,14 +5942,10 @@ bool VulkanSurfacePresenter::submitSurfaceCommands(
     u32 imageIndex,
     VkSemaphore sourceReadySemaphore,
     u64 sourceReadyValue,
-    u64& presentCpuNs,
-    u64& presentTimelineValueOut,
-    bool& queueSubmitSucceededOut,
-    bool& presentAcceptedOut)
+    u64& presentTimelineValueOut)
 {
+    const FrameTraceScope trace("WatermelonDS/SubmitSurfaceGpu");
     presentTimelineValueOut = 0;
-    queueSubmitSucceededOut = false;
-    presentAcceptedOut = false;
 
     if (imageIndex >= surfaceState.renderFinishedSemaphores.size()
         || surfaceState.renderFinishedSemaphores[imageIndex] == VK_NULL_HANDLE)
@@ -5976,6 +6024,43 @@ bool VulkanSurfacePresenter::submitSurfaceCommands(
         submitInfo.pNext = &timelineSubmitInfo;
     }
 
+    VkResult submitResult = VK_SUCCESS;
+
+    if (!resetSurfaceInFlightFence(surfaceState))
+        return false;
+
+    {
+        std::scoped_lock queueLock(melonDS::VulkanContext::Get().GetPresentQueueLock());
+        submitResult = vkQueueSubmit(queue, 1, &submitInfo, surfaceState.inFlightFence);
+        if (submitResult == VK_SUCCESS && waitsForFilter)
+            retro.filterSignalPending = false;
+    }
+    if (submitResult != VK_SUCCESS)
+    {
+        (void)createInFlightFence(surfaceState, true);
+        melonDS::Platform::Log(
+            melonDS::Platform::LogLevel::Error,
+            "VulkanSurfacePresenter: vkQueueSubmit failed for surface %d (%d)",
+            surfaceState.id,
+            static_cast<int>(submitResult)
+        );
+        return false;
+    }
+    surfaceState.lastSubmitSerial = nextSubmitSerial++;
+    if (nextSubmitSerial == 0)
+        nextSubmitSerial = 1;
+    if (surfaceState.timestampQueryPool != VK_NULL_HANDLE)
+        surfaceState.timestampPending = true;
+    presentTimelineValueOut = signalValue;
+    return true;
+}
+
+bool VulkanSurfacePresenter::presentSubmittedSurface(
+    SurfaceState& surfaceState, u32 imageIndex, u64& presentCpuNs, bool& presentAcceptedOut)
+{
+    const FrameTraceScope trace("WatermelonDS/QueuePresent");
+    const VkSemaphore renderFinishedSemaphore =
+        surfaceState.renderFinishedSemaphores[imageIndex];
     VkPresentInfoKHR presentInfo{};
     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     presentInfo.waitSemaphoreCount = 1;
@@ -6023,39 +6108,13 @@ bool VulkanSurfacePresenter::submitSurfaceCommands(
         }
     }
 
-    VkResult submitResult = VK_SUCCESS;
-    VkResult presentResult = VK_SUCCESS;
-
-    if (!resetSurfaceInFlightFence(surfaceState))
-        return false;
-
+    VkResult presentResult;
+    const u64 presentStartNs = PerfNowNs();
     {
         std::scoped_lock queueLock(melonDS::VulkanContext::Get().GetPresentQueueLock());
-        submitResult = vkQueueSubmit(queue, 1, &submitInfo, surfaceState.inFlightFence);
-        if (submitResult == VK_SUCCESS && waitsForFilter)
-            retro.filterSignalPending = false;
-        if (submitResult == VK_SUCCESS)
-        {
-            const u64 presentStartNs = PerfNowNs();
-            presentResult = vkQueuePresentKHR(queue, &presentInfo);
-            presentCpuNs += PerfNowNs() - presentStartNs;
-        }
+        presentResult = vkQueuePresentKHR(queue, &presentInfo);
     }
-    if (submitResult != VK_SUCCESS)
-    {
-        (void)createInFlightFence(surfaceState, true);
-        melonDS::Platform::Log(
-            melonDS::Platform::LogLevel::Error,
-            "VulkanSurfacePresenter: vkQueueSubmit failed for surface %d (%d)",
-            surfaceState.id,
-            static_cast<int>(submitResult)
-        );
-        return false;
-    }
-    queueSubmitSucceededOut = true;
-    surfaceState.lastSubmitSerial = nextSubmitSerial++;
-    if (nextSubmitSerial == 0)
-        nextSubmitSerial = 1;
+    presentCpuNs += PerfNowNs() - presentStartNs;
     presentAcceptedOut =
         presentResult == VK_SUCCESS
         || presentResult == VK_SUBOPTIMAL_KHR;
@@ -6063,11 +6122,6 @@ bool VulkanSurfacePresenter::submitSurfaceCommands(
         presentRejectedAfterSubmit++;
     if (presentResult == VK_ERROR_OUT_OF_DATE_KHR)
         presentOutOfDate++;
-
-    if (surfaceState.timestampQueryPool != VK_NULL_HANDLE)
-        surfaceState.timestampPending = true;
-
-    presentTimelineValueOut = signalValue;
 
     if (presentResult == VK_ERROR_OUT_OF_DATE_KHR)
     {

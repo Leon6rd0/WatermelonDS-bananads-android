@@ -1,3 +1,4 @@
+#include "FrameTraceScope.h"
 #include "MultiplayerSession.h"
 #include "EmulationThreadCpuPolicy.h"
 #include "performancehint/PerformanceHintWorker.h"
@@ -1350,10 +1351,8 @@ static bool perfForzadoPorPropiedadMI()
 #ifdef __ANDROID__
 
     static const bool forzado = [] {
-        char v[92] = {};
-        if (__system_property_get("debug.melonds.perf", v) > 0 && v[0] == '0')
-            return false;
-        return true;
+        char value[PROP_VALUE_MAX] = {};
+        return __system_property_get("debug.melonds.perf", value) > 0 && value[0] == '1';
     }();
     return forzado;
 #else
@@ -2044,6 +2043,7 @@ void MelonInstance::joinPendingFrameTail()
     if (sFrameTailWorkerActive)
         return;
 
+    const FrameTraceScope trace("WatermelonDS/WaitFrameTail");
     std::unique_lock<std::mutex> lock(frameTailMutex);
     frameTailCondition.wait(lock, [&] { return !frameTailJobPending; });
 }
@@ -2096,6 +2096,7 @@ MelonInstance::VulkanFrameTailResult MelonInstance::processFrameTail(
     bool measuringVulkan,
     const VulkanFrameTailInputs& tailInputs)
 {
+    const FrameTraceScope trace("WatermelonDS/FrameTail");
 
     if (renderFrame != nullptr && lastCompletedVulkanFrame == renderFrame)
     {
@@ -4000,9 +4001,13 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
             && hasValidFrame && lastCompletedVulkanFrame == renderFrame
             && deferredRenderer->HasDeferredFrameSubmission())
         {
-            const bool committed = frameQueue.waitForPresentationCommit(
-                renderFrame->frameId, framePublicationGeneration,
-                frameQueue.capturePresentationWaitEpoch(), kVulkanExactRealtimeGpuWaitBudgetNs);
+            bool committed;
+            {
+                const FrameTraceScope trace("WatermelonDS/WaitPresentationCommit");
+                committed = frameQueue.waitForPresentationCommit(
+                    renderFrame->frameId, framePublicationGeneration,
+                    frameQueue.capturePresentationWaitEpoch(), kVulkanExactRealtimeGpuWaitBudgetNs);
+            }
             if (committed)
             {
                 dependencyLock = acquireVulkanPresentationOperation();
@@ -4070,9 +4075,12 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
     if (currentRenderer == Renderer::Vulkan)
     {
         const u64 runFrameEndNs = PerfNowNs();
-        if (ndsRunEndNs > 0 && runFrameEndNs >= ndsRunEndNs)
-            vulkanPostRunCpuWindow.Add(runFrameEndNs - ndsRunEndNs);
-        vulkanRunFrameCpuWindow.Add(runFrameEndNs - runFrameStartNs);
+        if (measuringVulkan)
+        {
+            if (ndsRunEndNs > 0 && runFrameEndNs >= ndsRunEndNs)
+                vulkanPostRunCpuWindow.Add(runFrameEndNs - ndsRunEndNs);
+            vulkanRunFrameCpuWindow.Add(runFrameEndNs - runFrameStartNs);
+        }
 
         if (drsActivo && runFrameStartNs != 0)
         {
@@ -4091,7 +4099,8 @@ u32 MelonInstance::runFrame(bool frameskipSolicitado, u64 wmFrameDeadline)
             drsMargenSobreUmbral += sobre;
             drsMargenPos = (drsMargenPos + 1u) % kDrsMargenVentana;
         }
-        logVulkanPerformanceIfNeeded();
+        if (measuringVulkan)
+            logVulkanPerformanceIfNeeded();
     }
 
     {
@@ -8016,12 +8025,10 @@ std::vector<u32> MelonInstance::captureCurrentCompositedFrameForDebug()
 
 void MelonInstance::logVulkanPerformanceIfNeeded()
 {
-    if (!perfForzadoPorPropiedadMI() && !areRendererDebugToolsEnabled())
-        return;
-
     if (!vulkanRunFrameCpuWindow.Ready())
         return;
 
+    const FrameTraceScope trace("WatermelonDS/VulkanStats");
     const PerfSampleWindow<120>::Summary runFrameSummary = vulkanRunFrameCpuWindow.SummarizeAndReset();
     const PerfSampleWindow<120>::Summary setupSummary = vulkanSetupCpuWindow.SummarizeAndReset();
     const bool setupPerfEnabled = isVulkanSetupPerfLoggingEnabled();
@@ -8129,6 +8136,7 @@ void MelonInstance::logVulkanPerformanceIfNeeded()
     const FrameQueueStats queueStats = frameQueue.takeStatsSnapshotAndReset();
     VulkanPresenterPacingStats presenterStats{};
     {
+        const FrameTraceScope tracePresenter("WatermelonDS/VulkanStats/WaitPresenter");
         auto presentationOperationLock = acquireVulkanPresentationOperation();
         if (vulkanSurfacePresenter)
             presenterStats =
@@ -8447,6 +8455,7 @@ void MelonInstance::logVulkanPerformanceIfNeeded()
 
 void MelonInstance::saveRewindState(RewindSaveState* rewindSaveState)
 {
+    const FrameTraceScope trace("WatermelonDS/RewindCapture");
     Savestate* savestate = new Savestate(rewindSaveState->buffer, rewindSaveState->bufferSize, true);
     if (saveState(savestate, false))
     {

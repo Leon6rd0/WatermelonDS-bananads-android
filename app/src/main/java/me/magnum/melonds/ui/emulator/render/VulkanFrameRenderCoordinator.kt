@@ -6,6 +6,8 @@ import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Message
+import android.os.Process
+import android.util.Log
 import android.view.Surface
 import androidx.core.os.bundleOf
 import kotlinx.coroutines.CoroutineScope
@@ -274,6 +276,13 @@ class VulkanFrameRenderCoordinator(
         private var renderMessageQueued = false
 
         override fun onLooperPrepared() {
+            try {
+                // The native Vulkan producer runs at the same priority. A ready
+                // presentation must be able to finish while the next frame runs.
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (error: SecurityException) {
+                Log.d("VulkanPresentThread", "Display priority is unavailable", error)
+            }
             handler = object : Handler(looper) {
                 override fun handleMessage(msg: Message) {
                     when (msg.what) {
