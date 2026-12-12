@@ -1647,7 +1647,12 @@ open class EmulatorActivity : AppCompatActivity() {
         val displays = deviceLayoutDisplayMapper.mapDisplaysToLayoutDisplays(currentDisplay, secondaryDisplay)
         viewModel.setConnectedDisplays(displays)
 
-        val usePanelActivity = PhantomPlayer.current == null && currentDisplay.displayId == Display.DEFAULT_DISPLAY &&
+        // Android 16 on the Duo applies the secondary panel's media volume when
+        // a second activity from the emulator opens on that display.
+        val keepAudioOnLaunchDisplay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            Build.MANUFACTURER == "Moorechip" && Build.MODEL == "Retroid Pocket Duo"
+        val usePanelActivity = !keepAudioOnLaunchDisplay && PhantomPlayer.current == null &&
+            currentDisplay.displayId == Display.DEFAULT_DISPLAY &&
             displays.mainScreenDisplay.type == LayoutDisplay.Type.BUILT_IN &&
             displays.secondaryScreenDisplay?.type == LayoutDisplay.Type.BUILT_IN
         showExternalDisplay(secondaryDisplay.takeIf { PhantomPlayer.current == null || phantomPlayerResumed }, usePanelActivity)
